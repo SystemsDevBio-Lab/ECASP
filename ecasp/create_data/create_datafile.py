@@ -14,12 +14,33 @@ import ecasp.create_data.paralogs as paralogs
 
 donor_motif_counts = {}  # Initialize counts
 acceptor_motif_counts = {}  # Initialize counts
+union_stats = {"sites_excluded": 0, "label_conflicts": 0}  # Only used by parse_type == 'union'
 
-def get_sequences_and_labels(db, output_dir, seq_dict, chrom_dict, train_or_test, parse_type="canonical", biotype="protein-coding", canonical_only=True, write_fasta=False):
+
+def load_excluded_sites(path):
+    """Read a TSV with columns chrom, strand, type (donor/acceptor), pos (1-based genomic coordinate of the exonic
+    base next to the intron). Returns a set of (chrom, strand, label, pos) with label 2 = donor, 1 = acceptor."""
+    if not path:
+        return set()
+    out = set()
+    with open(path) as f:
+        header = f.readline().rstrip("\n").split("\t")
+        ic, ist, it, ip = (header.index(k) for k in ("chrom", "strand", "type", "pos"))
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            out.add((p[ic], p[ist], 2 if p[it] == "donor" else 1, int(p[ip])))
+    return out
+
+def get_sequences_and_labels(db, output_dir, seq_dict, chrom_dict, train_or_test, parse_type="canonical", biotype="protein-coding", canonical_only=True, write_fasta=False, excluded_sites=None):
     """
     Extract sequences for each protein-coding gene, reverse complement sequences for genes on the reverse strand,
     and label donor and acceptor sites correctly based on strand orientation.
+
+    parse_type 'union' writes one entry per gene whose labels are the union of the splice sites of all its
+    transcripts (sites listed in excluded_sites are left unlabelled). 'all_isoforms' writes one entry per transcript.
     """
+    excluded_sites = excluded_sites or set()
+    union_stats.update(sites_excluded=0, label_conflicts=0)
     fw_stats = open(os.path.join(output_dir, f"{train_or_test}_stats.txt"), "w")
     if write_fasta:
         fasta_handle = open(os.path.join(output_dir, f"{train_or_test}.fa"), "w")  # Open a file to write FASTA format sequences
@@ -30,6 +51,26 @@ def get_sequences_and_labels(db, output_dir, seq_dict, chrom_dict, train_or_test
     TX_END = []    # Position where transcription ends
     SEQ = []       # Nucleotide sequence
     LABEL = []     # Label for each nucleotide in the sequence
+
+    def append_entry(gene, gene_id, gene_seq, labels):
+        NAME.append(gene_id)
+        CHROM.append(gene.seqid)
+        STRAND.append(gene.strand)
+        TX_START.append(str(gene.start))
+        TX_END.append(str(gene.end))
+        SEQ.append(gene_seq)
+        LABEL.append(''.join(str(num) for num in labels))
+        # Write to the FASTA file if the path is provided
+        if write_fasta:
+            record = SeqRecord.SeqRecord(
+                Seq(gene_seq),
+                id=gene_id,
+                description=f"{gene.seqid}:{gene.start}-{gene.end}({gene.strand})"
+            )
+            SeqIO.write(record, fasta_handle, "fasta")
+        fw_stats.write(f"{gene.seqid}\t{gene.start}\t{gene.end}\t{gene.id}\t{1}\t{gene.strand}\n")
+        utils.check_and_count_motifs(gene_seq, labels, donor_motif_counts, acceptor_motif_counts)
+
     for gene in db.features_of_type('gene'):
         if "exception" in gene.attributes.keys() and gene.attributes["exception"][0] == "trans-splicing":
             continue
@@ -75,9 +116,17 @@ def get_sequences_and_labels(db, output_dir, seq_dict, chrom_dict, train_or_test
                     max_trans = transcript
                     max_len = transcript.end - transcript.start + 1
             transcripts_ls = [max_trans]
-        elif parse_type == 'all_isoforms':
+        elif parse_type in ('all_isoforms', 'union'):
             transcripts_ls = transcripts
-        
+
+        def mark(idx, value, genomic_pos):
+            if (gene.seqid, gene.strand, value, genomic_pos) in excluded_sites:
+                union_stats["sites_excluded"] += 1
+                return
+            if labels[idx] not in (0, value):
+                union_stats["label_conflicts"] += 1
+            labels[idx] = value
+
         # Process transcripts
         for transcript in transcripts_ls:
             exons = list(db.children(transcript, featuretype='exon', order_by='start'))
@@ -91,43 +140,30 @@ def get_sequences_and_labels(db, output_dir, seq_dict, chrom_dict, train_or_test
                     if gene.strand == '+':
                         d_idx = first_site
                         a_idx = second_site
+                        d_pos, a_pos = exons[i].end, exons[i + 1].start
                     elif gene.strand == '-':
                         d_idx = len(labels) - second_site-1
                         a_idx = len(labels) - first_site-1
+                        d_pos, a_pos = exons[i + 1].start, exons[i].end
                     # Check if the donor / acceptor sites are valid
                     d_motif = str(gene_seq[d_idx+1:d_idx+3])
                     a_motif = str(gene_seq[a_idx-2:a_idx])
-                    if not canonical_only:
-                        labels[d_idx] = 2   # Mark donor site
-                        labels[a_idx] = 1  # Mark acceptor site
-                    elif (d_motif == "GT" and a_motif == "AG") or (d_motif == "GC" and a_motif == "AG") or (d_motif == "AT" and a_motif == "AC"):
-                        labels[d_idx] = 2   # Mark donor site
-                        labels[a_idx] = 1  # Mark acceptor site
-            labels_str = ''.join(str(num) for num in labels)
-            NAME.append(gene_id)
-            CHROM.append(gene.seqid)
-            STRAND.append(gene.strand)
-            TX_START.append(str(gene.start))
-            TX_END.append(str(gene.end))
-            SEQ.append(gene_seq)
-            LABEL.append(labels_str)
-
-            # Write to the FASTA file if the path is provided
-            if write_fasta:
-                record = SeqRecord.SeqRecord(
-                    Seq(gene_seq),
-                    id=gene_id,
-                    description=f"{gene.seqid}:{gene.start}-{gene.end}({gene.strand})"
-                )
-                SeqIO.write(record, fasta_handle, "fasta")
-
-            fw_stats.write(f"{gene.seqid}\t{gene.start}\t{gene.end}\t{gene.id}\t{1}\t{gene.strand}\n")
-            utils.check_and_count_motifs(gene_seq, labels, donor_motif_counts, acceptor_motif_counts)
+                    if not canonical_only or (d_motif == "GT" and a_motif == "AG") or (d_motif == "GC" and a_motif == "AG") or (d_motif == "AT" and a_motif == "AC"):
+                        mark(d_idx, 2, d_pos)  # Mark donor site
+                        mark(a_idx, 1, a_pos)  # Mark acceptor site
+            if parse_type == 'union':
+                continue  # one entry per gene, written after all transcripts are processed
+            append_entry(gene, gene_id, gene_seq, labels)
+        if parse_type == 'union':
+            append_entry(gene, gene_id, gene_seq, labels)
     print(f"Total SEQ: {len(SEQ)}")
+    if parse_type == 'union':
+        print(f"Union labels: {union_stats['sites_excluded']} excluded site hits, {union_stats['label_conflicts']} donor/acceptor conflicts")
     fw_stats.close()
     if write_fasta:
         fasta_handle.close()  # Close the FASTA file handle
     return [NAME, CHROM, STRAND, TX_START, TX_END, SEQ, LABEL]
+
 
 
 def create_datafile(args):
@@ -139,6 +175,7 @@ def create_datafile(args):
     os.makedirs(args.output_dir, exist_ok=True)
     db = utils.create_or_load_db(args.annotation_gff, db_file=f'{args.annotation_gff}_db')
     seq_dict = SeqIO.to_dict(SeqIO.parse(args.genome_fasta, "fasta"))
+    excluded = load_excluded_sites(getattr(args, "exclude_sites", None))
         
     # Find all distinct chromosomes and split them
     TRAIN_CHROM_GROUP, VAL_CHROM_GROUP, TEST_CHROM_GROUP = utils.split_chromosomes(seq_dict, method=args.split_method, split_ratio=args.split_ratio)
@@ -150,17 +187,17 @@ def create_datafile(args):
     # Collect sequences and labels for testing and/or training groups
     if args.chr_split == 'test':
         print("> Creating test datafile...")
-        test_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TEST_CHROM_GROUP, 'test', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta)
+        test_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TEST_CHROM_GROUP, 'test', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta, excluded_sites=excluded)
         paralogs.write_h5_file(args.output_dir, "test", test_data)
     elif args.chr_split == 'train-test':
         print("> Creating train datafile...")
-        train_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TRAIN_CHROM_GROUP, 'train', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta)
+        train_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TRAIN_CHROM_GROUP, 'train', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta, excluded_sites=excluded)
         val_data = None
         if VAL_CHROM_GROUP:
             print("> Creating validation datafile...")
-            val_data = get_sequences_and_labels(db, args.output_dir, seq_dict, VAL_CHROM_GROUP, 'validation', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta)
+            val_data = get_sequences_and_labels(db, args.output_dir, seq_dict, VAL_CHROM_GROUP, 'validation', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta, excluded_sites=excluded)
         print("> Creating test datafile...")
-        test_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TEST_CHROM_GROUP, 'test', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta)
+        test_data = get_sequences_and_labels(db, args.output_dir, seq_dict, TEST_CHROM_GROUP, 'test', parse_type=args.parse_type, biotype=args.biotype, canonical_only=args.canonical_only, write_fasta=args.write_fasta, excluded_sites=excluded)
         if args.remove_paralogs:
             # Remove homologous sequences
             print("> Removing homologous sequences in test...")
