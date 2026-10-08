@@ -49,15 +49,29 @@ def main():
     tidx = np.array([tissues.index(tissue_of[s]) if s in tissue_of else -1 for s in samples])
     M = np.zeros((len(samples), len(tissues)), np.float32)
     M[np.nonzero(tidx >= 0)[0], tidx[tidx >= 0]] = 1
-    names, genes, counts = [], [], []
-    reader = pd.read_csv(DL / "GTEx_Analysis_2017-06-05_v8_STARv2.5.3a_junctions.gct.gz", sep="\t", skiprows=2,
-                         chunksize=5000, dtype={c: np.int32 for c in samples})
-    for k, ch in enumerate(reader):
-        names += ch["Name"].tolist(); genes += ch["Description"].tolist()
-        counts.append(ch[samples].to_numpy(np.float32) @ M)
-        if k % 10 == 0:
-            print("junction rows", len(names), flush=True)
-    C = np.concatenate(counts)  # [junctions, tissues]
+    cache = OUT / "junction_by_tissue.npz"
+    if cache.exists():
+        z = np.load(cache, allow_pickle=True); names, genes, C = list(z["names"]), list(z["genes"]), z["C"]
+        counts = None
+    else:
+        names, genes, counts = [], [], []
+    valid = tidx >= 0; tv = tidx[valid]
+    with gzip.open(DL / "GTEx_Analysis_2017-06-05_v8_STARv2.5.3a_junctions.gct.gz", "rt") as f:
+        if counts is None:
+            f = iter(())
+        for _ in range(3 if counts is not None else 0):
+            f.readline()
+        for k, line in enumerate(f):
+            a = line.index("\t"); b = line.index("\t", a + 1)
+            names.append(line[:a]); genes.append(line[a + 1:b])
+            v = np.fromstring(line[b + 1:], dtype=np.float64, sep="\t")
+            counts.append(np.bincount(tv, weights=v[valid], minlength=len(tissues)).astype(np.float32))
+            if k % 20000 == 0:
+                print("junction rows", k, flush=True)
+    counts = [np.stack(counts)] if counts is not None else None
+    if counts is not None:
+        C = np.concatenate(counts)  # [junctions, tissues]
+        np.savez_compressed(cache, names=np.array(names), genes=np.array(genes), C=C)
     st = gene_strands()
     parts = [n.split("_") for n in names]
     chrom = np.array([p[0] for p in parts]); start = np.array([int(p[1]) for p in parts]); end = np.array([int(p[2]) for p in parts])
@@ -71,7 +85,7 @@ def main():
         m = keep & (chrom == c) & (strand == s)
         if not m.any():
             continue
-        js, je, jc = start[m], end[m], C[m]
+        js, je, jc = start[m], end[m], C[m].astype(np.float64)  # float64: cumulative sums reach ~1e9
         don = js - 1 if s == "+" else je + 1
         acc = je + 1 if s == "+" else js - 1
         # reads ending at each site
@@ -93,6 +107,7 @@ def main():
             use[i] = u; cov[i] = u + covering[r]
     tpm = pd.read_csv(DL / "GTEx_Analysis_2017-06-05_v8_RNASeQCv1.1.9_gene_median_tpm.gct.gz", sep="\t", skiprows=2)
     tpm["gid"] = tpm.Name.str.split(".").str[0]
+    tpm = tpm[~tpm.Name.str.contains("_PAR_Y")].drop_duplicates("gid")
     e = np.load(BASE / "round2/condition/rbp_expression.npz", allow_pickle=True)
     rbp_ids = list(e["rbp_ids"]); t2 = tpm.set_index("gid").reindex(rbp_ids)
     missing = [r for r, i in zip(e["rbp_names"], rbp_ids) if t2.loc[i].isna().all()]

@@ -237,6 +237,8 @@ def main():
                     help="alt: train only on sites whose pooled usage over training cell types is within [0.02, 0.98]")
     ap.add_argument("--gtex-weight", type=float, default=0.0,
                     help="> 0: add GTEx adult-tissue deviations (training chromosomes of the fit set only) as a second task sharing the site network")
+    ap.add_argument("--lowrank-target", type=int, default=0,
+                    help="> 0: replace each fit site's observed deviations by their read-weighted projection on the top components of the fit sites' deviation matrix (denoised targets; evaluation still uses raw observations)")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--dropout", type=float, default=0.2)
@@ -294,6 +296,21 @@ def main():
     fit_sel = fit & usable & (alt if args.train_sites == "alt" else True)
     fit_idx = np.nonzero(fit_sel)[0]; val_idx = np.nonzero(val & usable)[0]; ev_idx = np.nonzero(ev)[0]
     obs_dev = L - offset[:, None]  # observed deviation from the fixed offset (clipped logits)
+    if args.lowrank_target > 0:
+        k = args.lowrank_target; tr = np.nonzero(train_ct)[0]
+        W_ = np.where(covm, N / (N + 50.0), 0.0)[:, tr]; O_ = np.nan_to_num(obs_dev[:, tr])
+        well = fit_idx[(covm[fit_idx][:, tr].sum(1) >= 0.8 * len(tr))]
+        if len(well) < 200:
+            well = fit_idx[np.argsort(-covm[fit_idx][:, tr].sum(1))[:2000]]
+        Ow = O_[well] - O_[well].mean(1, keepdims=True)
+        V = np.linalg.svd(Ow, full_matrices=False)[2][:k]  # [k, training cell types]
+        for s0 in range(0, len(fit_idx), 20000):
+            b = fit_idx[s0:s0 + 20000]; w_ = W_[b]
+            A = np.einsum("kc,bc,jc->bkj", V, w_, V) + 1e-3 * np.eye(k)[None]
+            y = np.einsum("kc,bc->bk", V, w_ * O_[b])
+            coef = np.linalg.solve(A, y[..., None])[..., 0]
+            obs_dev[np.ix_(b, tr)] = coef @ V
+        print(f"low-rank targets: {k} components from {len(well)} well-covered fit sites", flush=True)
     hd = np.isin(sites.gene.values[fit_idx], list(hd_genes))
     pool_hd, pool_all = fit_idx[hd], fit_idx
     print(f"design {args.design} fold {args.fold}: fit sites {len(fit_idx)} (in high-difference genes {hd.sum()}), "
