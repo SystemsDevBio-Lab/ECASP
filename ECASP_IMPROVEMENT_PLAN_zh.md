@@ -70,6 +70,8 @@
 19. **训练数据的抽样。** 每批训练数据里，一半来自高差异基因，一半随机抽取，稳定的位点也要保留。定义高差异基因时，不使用留出细胞类型的读数。
 
 20. **留出细胞类型。** 在每个系统内部各随机留出约 20% 的细胞类型，完全不参与训练（约 28 种）；只有一两种细胞类型的系统不留出。留出名单在训练前定下并写进记录。
+    - 2026-10-08 定下的名单：15 个系统的 190 种细分细胞类型中，至少有 200 个细胞的有 145 种；在其中随机留出 28 种（随机数种子 20261008）。中间中胚层、肢芽和感觉神经元三个系统各只有两种细胞类型，不留出。名单文件是 /home2/xyf/project/OpenSpliceAI/redesign_20261008/round2/cell_types.tsv。
+    - 留出的 28 种：血液的红系细胞；颅面的 PA1/2 distal 和 PA1/2 hand2；内胚层的 hepatocyte-1；内皮的 vascular endothelium-2；表皮的 undefined-3；头部中胚层的 undefined (CYP26C1) 和 undefined-6；神经前体的 ACP、dorsal telencephalon-1、dorsal telencephalon-2、floor plate、p2/p3 和 ventral telencephalon-1；神经元的 MNs/MN 和 midbrain Pitx2 neurons；施万细胞系统的 sympathetic neuron；体壁侧板中胚层的 anterior somatic LPM-2 和 anterior somatic LPM-4；体节的 aPSM、chondrogenic progenitor、dermomyotome 和 migrating hypaxial muscle-1；内脏侧板中胚层的 atria cardiomyocyte-1、hepatic stellate cell-3、pharyngeal mesoderm、undefined-4 和 ventricle cardiomyocyte-1。
 
 ### 第二轮的评估
 
@@ -86,6 +88,8 @@
 24. **随机种子和置信区间。** 每种设计训练三个随机种子；置信区间只在最终报告时按基因重抽样算一次。具体的通过标准在使用测试集之前写进本文档。
 
 25. **随机种子：开发阶段每种设置只训练一个种子。** 第一轮、第二轮在开发和比较设计时都只用一个种子；到最后需要确认结果时，再对选定的设计训练多个种子。上文各条中"训练三个随机种子"的说法，都按这一条执行。
+
+26. **第二轮的基础模型用第一轮实验组的模型。** 即用 GENCODE 加我们转录本的合并标签训练的模型（种子 1，验证损失最低的第 7 轮）。实验组和对照组在各项指标上差别很小，用实验组可以让论文的叙述保持一致：第二轮建立在用我们的数据训练的模型之上。
 
 ## 二、还没定
 
