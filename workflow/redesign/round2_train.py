@@ -44,8 +44,14 @@ FOLDS = {0: ["chr2", "chr13", "chr20"], 1: ["chr4", "chr12", "chr21", "chrY"], 2
          3: ["chr10", "chr15", "chr19"], 4: ["chr16", "chr18", "chr22", "chrX"]}
 
 
+EPS = 0.02
+
+
 def logit_u(R, N):
-    p = (R + 0.5) / (N + 1.0)
+    """Observed logit usage, clipped to [EPS, 1 - EPS]. Clipping (rather than adding pseudo-counts) keeps constitutive
+    sites at the same value whatever the read depth, so depth differences between cell types do not show up as
+    deviations."""
+    p = np.clip(R / np.maximum(N, 1), EPS, 1 - EPS)
     return np.log(p / (1 - p))
 
 
@@ -129,7 +135,7 @@ def binom_nll(eta, R, N, mask):
     return -(l * mask).sum() / (N * mask).sum().clamp_min(1)
 
 
-def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev):
+def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev, hd_mask=None):
     model.eval()
     with torch.no_grad():
         D = []
@@ -146,17 +152,23 @@ def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev):
     with np.errstate(all="ignore"):
         mo = np.where(covt, L, np.nan); mp = np.where(covt, D, np.nan)
         obs_mean = np.nanmean(mo, 1, keepdims=True); pred_mean = np.nanmean(mp, 1, keepdims=True)
-    for name, cols in (("training_cell_types", train_ct), ("held_out_cell_types", held_ct)):
-        sel = cov & cols[None, :] & ok[:, None]
-        a = (L - obs_mean)[sel]; b = (D - pred_mean)[sel]
-        res[name] = {"corr": float(np.corrcoef(a, b)[0, 1]) if len(a) > 2 else None, "pairs": int(sel.sum()),
-                     "sites": int(sel.any(1).sum())}
+    subsets = [("", np.ones(len(idx), bool))]
+    if hd_mask is not None:
+        subsets.append(("high_dtu_genes_", hd_mask[idx]))
+    for prefix, rows in subsets:
+        for name, cols in (("training_cell_types", train_ct), ("held_out_cell_types", held_ct)):
+            sel = cov & cols[None, :] & (ok & rows)[:, None]
+            a = (L - obs_mean)[sel]; b = (D - pred_mean)[sel]
+            res[prefix + name] = {"corr": float(np.corrcoef(a, b)[0, 1]) if len(a) > 2 else None, "pairs": int(sel.sum()),
+                                  "sites": int(sel.any(1).sum())}
     return res, D
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--design", choices=["interaction", "film", "identity", "system", "offset"], required=True)
+    ap.add_argument("--inputs", default="embed", choices=["embed", "embed+structure", "structure"],
+                    help="site inputs: round-1 trunk features, predicted-structure features, or both")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--dropout", type=float, default=0.2)
@@ -173,6 +185,9 @@ def main():
     torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)
     dev = f"cuda:{args.gpu}"
     sites, ct, R, N, Rc, Nc, F, X_cond_np, sys_idx, n_sys = load()
+    if args.inputs != "embed":
+        S = np.load(R2 / "embed/structure_features.npy").astype(np.float32)
+        F = S if args.inputs == "structure" else np.concatenate([F, S], 1)
     held_ct = ct.held_out.values.astype(bool); train_ct = ~held_ct
     chrom = sites.chrom.values; split = sites.split.values
     if args.fold >= 0:
@@ -232,10 +247,11 @@ def main():
             if bad >= args.patience:
                 break
     model.load_state_dict(best_state)
-    res, D = evaluate(model, F, X_cond, ev_idx, R, N, offset, train_ct, held_ct, dev)
-    out = dict(design=args.design, fold=args.fold, seed=args.seed, best_epoch=best_ep, validation_corr=best, **res)
+    hd_all = np.isin(sites.gene.values, list(hd_genes))
+    res, D = evaluate(model, F, X_cond, ev_idx, R, N, offset, train_ct, held_ct, dev, hd_mask=hd_all)
+    out = dict(design=args.design, inputs=args.inputs, fold=args.fold, seed=args.seed, best_epoch=best_ep, validation_corr=best, **res)
     od = R2 / "runs"; od.mkdir(exist_ok=True)
-    name = f"{args.design}_fold{args.fold}_seed{args.seed}{args.tag}"
+    name = f"{args.design}_{args.inputs}_fold{args.fold}_seed{args.seed}{args.tag}"
     (od / f"{name}.json").write_text(json.dumps(out, indent=1))
     np.save(od / f"{name}_pred.npy", D.astype(np.float16)); np.save(od / f"{name}_idx.npy", ev_idx)
     torch.save(best_state, od / f"{name}.pt")
