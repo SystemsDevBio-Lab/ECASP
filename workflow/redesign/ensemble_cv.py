@@ -10,6 +10,8 @@ z = np.load(f"{R2}/usage/counts.npz", allow_pickle=True); ct = pd.read_csv(f"{R2
 R, N = z["site_reads"][:n].T, z["span_reads"][:n].T; held = ct.held_out.values; train = ~held
 p = np.clip(R / np.maximum(N, 1), .02, .98); L = np.log(p / (1 - p)); cov = N >= 150; covt = cov & train[None]; ok = covt.sum(1) >= 2
 obs = L - np.nanmean(np.where(covt, L, np.nan), 1, keepdims=True)
+off = np.nanmean(np.where((N >= 30) & train[None], L, np.nan), 1, keepdims=True)
+U = R / np.maximum(N, 1); obsU = U - np.nanmean(np.where(covt, U, np.nan), 1, keepdims=True)
 for pat in sys.argv[1:]:
     files = sorted(glob.glob(f"{R2}/runs/{pat}_pred.npy"))
     P = np.zeros(R.shape, np.float64); c = np.zeros(len(R))
@@ -18,8 +20,9 @@ for pat in sys.argv[1:]:
         P[idx] += D; c[idx] += 1
     ev = c > 0; P[ev] /= c[ev][:, None]
     P = P - np.nanmean(np.where(covt, P, np.nan), 1, keepdims=True)
+    PU = 1 / (1 + np.exp(-(off + P))); PU = PU - np.nanmean(np.where(covt, PU, np.nan), 1, keepdims=True)
     res = []
     for cols in (train, held):
         sel = cov & cols[None] & (ok & ev)[:, None]
-        res.append(np.corrcoef(obs[sel], P[sel])[0, 1])
-    print(f"{pat:55s} files {len(files):3d} | training cell types {res[0]:.4f} | held-out cell types {res[1]:.4f}")
+        res += [np.corrcoef(obs[sel], P[sel])[0, 1], np.corrcoef(obsU[sel], PU[sel])[0, 1]]
+    print(f"{pat:45s} files {len(files):3d} | training types logit {res[0]:.4f} usage {res[1]:.4f} | held-out logit {res[2]:.4f} usage {res[3]:.4f}")

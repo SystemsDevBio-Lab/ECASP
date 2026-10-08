@@ -239,6 +239,8 @@ def main():
                     help="> 0: add GTEx adult-tissue deviations (training chromosomes of the fit set only) as a second task sharing the site network")
     ap.add_argument("--lowrank-target", type=int, default=0,
                     help="> 0: replace each fit site's observed deviations by their read-weighted projection on the top components of the fit sites' deviation matrix (denoised targets; evaluation still uses raw observations)")
+    ap.add_argument("--gene-fraction", type=float, default=1.0,
+                    help="< 1: train on a random subset of the fit genes (learning curve); evaluation unchanged")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--dropout", type=float, default=0.2)
@@ -295,6 +297,10 @@ def main():
     alt = (pooled >= EPS) & (pooled <= 1 - EPS)
     fit_sel = fit & usable & (alt if args.train_sites == "alt" else True)
     fit_idx = np.nonzero(fit_sel)[0]; val_idx = np.nonzero(val & usable)[0]; ev_idx = np.nonzero(ev)[0]
+    if args.gene_fraction < 1:
+        fg = np.unique(sites.gene.values[fit_idx])
+        keep_g = set(np.random.default_rng(100 + args.seed).choice(fg, int(round(args.gene_fraction * len(fg))), replace=False))
+        fit_idx = fit_idx[np.isin(sites.gene.values[fit_idx], list(keep_g))]
     obs_dev = L - offset[:, None]  # observed deviation from the fixed offset (clipped logits)
     if args.lowrank_target > 0:
         k = args.lowrank_target; tr = np.nonzero(train_ct)[0]
