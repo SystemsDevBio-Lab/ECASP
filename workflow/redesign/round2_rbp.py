@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Round 2 condition vectors (ECASP_IMPROVEMENT_PLAN_zh.md, item 12): RBP expression per cell type and per system.
 
-RBPs: the 344 of the original condition vector (data/final_RBP_gene_names.txt) plus NOVA2 and SON, mapped to Ensembl
+RBPs: the 344 of the original condition vector (data/final_RBP_gene_names.txt) plus 12 neural and muscle
+splicing regulators requested by the user (NOVA2, SON, RBM20, MBNL2, PTBP2, CELF4, SRRM4, ELAVL2-4, CELF2, RBPMS), mapped to Ensembl
 IDs with GENCODE v32 gene names. Expression: short-read counts summed over the cells of each condition, scaled to
 counts per million of that condition's total counts, then log1p. Each RBP is standardized with the mean and standard
 deviation over the training cell types only; the same transform is applied to held-out cell types and to systems.
@@ -44,7 +45,9 @@ def symbol_to_id():
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    rbp = [l.strip() for l in open(REPO / "data/final_RBP_gene_names.txt") if l.strip()] + ["NOVA2", "SON"]
+    EXTRA = ["NOVA2", "SON", "RBM20", "MBNL2", "PTBP2", "CELF4", "SRRM4", "ELAVL2", "ELAVL3", "ELAVL4", "CELF2", "RBPMS"]
+    base = [l.strip() for l in open(REPO / "data/final_RBP_gene_names.txt") if l.strip()]
+    rbp = base + [g for g in EXTRA if g not in base]
     s2i = symbol_to_id()
     missing = [g for g in rbp if g not in s2i]
     assert not missing, f"no GENCODE v32 ID for {missing}"
