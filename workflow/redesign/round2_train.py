@@ -55,9 +55,10 @@ def logit_u(R, N):
     return np.log(p / (1 - p))
 
 
-def load(condition="rbp_expression.npz"):
+def load(condition="rbp_expression.npz", labels="usage"):
+    """labels: "usage" (transcript-based, round2_usage.py) or "usage_reads" (junction reads, round2_usage_reads.py)"""
     sites = pd.read_csv(R2 / "usage/sites.tsv", sep="\t")
-    z = np.load(R2 / "usage/counts.npz", allow_pickle=True)
+    z = np.load(R2 / labels / "counts.npz", allow_pickle=True)
     ct = pd.read_csv(R2 / "cell_types.tsv", sep="\t"); n = len(ct)
     R, N = z["site_reads"][:n].T.astype(np.float32), z["span_reads"][:n].T.astype(np.float32)  # [sites, cell types]
     scale = np.minimum(1.0, CAP / np.maximum(N, 1)); Rc, Nc = R * scale, N * scale
@@ -241,6 +242,8 @@ def main():
                     help="> 0: replace each fit site's observed deviations by their read-weighted projection on the top components of the fit sites' deviation matrix (denoised targets; evaluation still uses raw observations)")
     ap.add_argument("--gene-fraction", type=float, default=1.0,
                     help="< 1: train on a random subset of the fit genes (learning curve); evaluation unchanged")
+    ap.add_argument("--labels", default="usage", choices=["usage", "usage_reads"],
+                    help="label counts: transcript-based (usage) or junction-read-based (usage_reads)")
     ap.add_argument("--condition", default="rbp_expression.npz",
                     help="condition file in round2/condition/ (same layout as rbp_expression.npz: conditions, z)")
     ap.add_argument("--rank", type=int, default=32)
@@ -258,7 +261,7 @@ def main():
     args = ap.parse_args()
     torch.manual_seed(args.seed); rng = np.random.default_rng(args.seed)
     dev = f"cuda:{args.gpu}"
-    sites, ct, R, N, Rc, Nc, F, X_cond_np, sys_idx, n_sys = load(args.condition)
+    sites, ct, R, N, Rc, Nc, F, X_cond_np, sys_idx, n_sys = load(args.condition, args.labels)
     if "structure" in args.inputs:
         S = np.load(R2 / "embed/structure_features.npy").astype(np.float32)
         F = S if args.inputs == "structure" else np.concatenate([F, S], 1)
