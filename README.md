@@ -1,266 +1,117 @@
 <p align="center">
   <img src="Logo.png" alt="ECASP logo" width="720">
 </p>
-ECASP (Expression-Conditioned AI for Splicing Prediction) is a splice prediction framework reconstructed and extended in PyTorch, covering the full workflow from raw genomic input to splice-site prediction and variant annotation. This guide follows the two-stage training strategy used in the current Methods: first jointly train ECASP across multiple developmental systems while keeping the FiLM conditional branch active, then freeze FiLM and fine-tune the sequence backbone on the reference dataset under a zero-vector condition. During inference and variant annotation, the true expression vector of the target system is injected again to obtain system-specific predictions.
 
-## Quick Start
+# ECASP
 
-If you mainly want to run inference first rather than retrain the whole pipeline, you can directly use the bundled Stage 2 ECASP checkpoint [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt) together with the ready-to-use system condition vector [`data/blood_features.json`](data/blood_features.json).
+[中文说明](README_zh.md) · [Model code](workflow/redesign/) · [Earlier checkpoint guide](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README.md)
 
-1. Install:
+**Expression-Conditioned AI for Splicing Prediction** connects two questions. Where does a DNA sequence support a splice acceptor or donor? How does use of that site vary across 15 developmental systems with different gene expression profiles?
 
-```bash
-pip install -e .
-ecasp --help
-```
+| Question | Input | Output |
+| --- | --- | --- |
+| Where is the site? | Genomic DNA in transcript orientation | Per-base probabilities of background, acceptor and donor |
+| How does usage vary? | Frozen sequence features and system expression | A system-specific shift in the log odds of site usage |
+| What changes with a variant? | Reference and alternate sequences, expression and a usage baseline | Predicted usage for each allele and system, with gain or loss scores |
 
-2. Run variant annotation directly:
+**Availability.** The current two-layer model is implemented in [`workflow/redesign/`](workflow/redesign/). This checkout includes the source code. The matching sequence and conditional weights, study data and derived arrays are separate research assets. The [bundled checkpoints](checkpoints/) and [blood expression vector](data/blood_features.json) belong to the earlier release. Use the [earlier guide](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README.md) for its `ecasp variant`, `transfer` and `gradient-rbp-attribution` commands.
 
-```bash
-ecasp variant \
-  --input /path/input.vcf \
-  --output /path/output_annotated.vcf \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json
-```
+## Quick start
 
-3. Inspect RBP/HVG gradients or contribution scores in the same system context:
+Run from the repository root in a Python environment with PyTorch. See [setup.py](setup.py) for package requirements. The training and embedding scripts use CUDA. The example below runs on CPU with random weights and synthetic inputs.
 
 ```bash
-ecasp gradient-rbp-attribution \
-  --variant 'chr17:28369751:G>GC' \
-  --gene VTN \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json \
-  --film-strengths 1 \
-  --target DS_AG \
-  --rank-metric gradxinput \
-  --top-k 20 \
-  --output /path/vtn_blood_rbp_gradient.tsv
+python -m pip install -e .
+python -m ecasp --help
+python workflow/redesign/sys_train.py --help
 ```
 
-To compare against the reference-only baseline, simply switch `--model` to [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt).
+```python
+import torch
+from workflow.redesign.sys_train import Model
 
-If you want a different developmental system, you can later export its JSON vector from [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv) via `ecasp prepare-rbp-expression`.
+model = Model("film", 384, 714, 32, 512, 0.5, "mlp_lnonly").eval()
+with torch.no_grad():
+    D = model(torch.randn(2, 384), torch.randn(15, 714))
+print(D.shape)  # torch.Size([2, 15])
+```
 
----
+Each row represents a site and each column a system. These are raw model outputs before centering or adding a baseline. The example checks the interface only.
 
-## Contents
+## How ECASP learns site usage
 
-- [Environment and Resources](#resources)
-- [Full Workflow Overview](#workflow-overview)
-- [Generate HDF5 Data (`create-data`)](#create-data)
-- [Build Condition Vectors (`prepare-rbp-expression`)](#prepare-rbp-expression)
-- [Stage 1: Multi-System Joint Training (`train`)](#train)
-- [Stage 2: Freeze FiLM and Fine-Tune the Backbone on Reference Data (`transfer`)](#transfer)
-- [Variant Annotation (`variant`)](#variant)
-- [RBP Gradient / Contribution Analysis](#gradient-rbp-attribution)
+### 1. Sequence layer
 
----
+[Merge annotations](workflow/redesign/build_merged_annotation.py) from GENCODE v32 and embryonic long-read transcripts. Each gene receives the union of splice sites across retained transcripts. Long-read-only sites within 30 nt of a same-strand, same-type GENCODE site are excluded from the positive labels. Site coordinates refer to the exonic base adjacent to the intron.
 
-<a id="resources"></a>
-## Environment and Resources
+The [sequence network](ecasp/train_base/model.py) uses 5,000 nt of context on each side. After training, [feature extraction](workflow/redesign/round2_embed.py) keeps its weights fixed. Four stages of the residual network each contribute 32 channels at the site and their means over ±50 and ±300 nt, giving **384 features per site**.
 
-- **Dependencies**: Python >= 3.10, PyTorch (CUDA >= 11.7 recommended for GPU training), NumPy/Pandas/HDF5/pyfaidx, and related packages. Running `pip install -e .` installs the required Python packages.
-- **Hardware**: At least 16 GB of GPU memory is recommended for base-model and FiLM fine-tuning. Variant annotation can run on CPU, but it will be slower.
-- **Core data**:
-  - Reference genome FASTA (for example `data/genome.fa` plus `.fai`).
-  - Tissue- or species-specific GTF/GFF annotation files. The repository provides one example developmental-system annotation at [`data/tissue_gff3/blood.gff3`](data/tissue_gff3/blood.gff3).
-  - SpliceAI annotation files (for example `data/grch38.txt`) or a custom annotation.
-  - A concatenated and standardized RBP+HVG expression matrix, such as [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv).
-  - A ready-to-use example system vector: [`data/blood_features.json`](data/blood_features.json).
-  - Lightweight checkpoints: the repository already includes the final Stage 2 ECASP model [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt) and the baseline comparison model [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt).
+### 2. Expression-conditioned usage layer
 
-After installation, you can quickly verify the CLI with:
+For each site and system, [junction counting](workflow/redesign/round2_usage_reads.py) records reads that use the site (`R`) and all informative reads (`N`). The denominator includes reads supporting a competing junction. An unspliced read or a read ending before the decision adds nothing to either count. Observed usage is `R/N` where `N > 0`.
+
+The [condition vector](workflow/redesign/rbp458_condition.py) contains **368 RNA-binding proteins (RBPs) and 346 additional marker genes**. Short-read counts are pooled by system, transformed to `log(1 + CPM)` and standardized using the training systems. The fixed projection preserves the training expression profiles and the directions of RBPs with usable knockdown data.
+
+The [FiLM model](workflow/redesign/sys_train.py) maps sequence features to a 32-channel site vector `h_s`. Expression determines a scale and a shift for each channel. The model computes
+
+```text
+D(s,c) = wᵀ [γ(c) ⊙ h_s + β(c)]
+logit u(s,c) = logit u_pool(s) + D(s,c) − mean_train D(s,·)
+```
+
+The pooled baseline is the fraction of informative reads using the site across training systems. Training uses sites with pooled usage from 0.02 to 0.98 and coverage in at least two training systems. The binomial loss caps each site–system pair at 100 effective reads, scaling both counts together. These capped depths weight the training mean. A knockdown term encourages agreement between predicted and observed changes across sites within each experiment.
+
+## Running the research workflow
+
+The scripts retain study-specific paths. Set the input paths and `BASE` constants in the relevant scripts to your data locations before running them. The examples use `BASE` in the shell for the same project directory. Preparing expression data also requires `anndata` and `scanpy`.
+
+### Prepare the two layers
+
+1. Supply a GRCh38 FASTA and the annotation inputs in [build_merged_annotation.py](workflow/redesign/build_merged_annotation.py). The human split reserves chr6 and chr11 for validation and chr1, chr3, chr5, chr7 and chr9 for testing.
+2. Train the sequence model on the merged annotation. Set `BASE` and `FASTA` first.
 
 ```bash
-pip install -e .
-ecasp --help
+python workflow/redesign/build_merged_annotation.py --out-dir "$BASE/annotation"
+python -m ecasp create-data \
+  --annotation-gff "$BASE/annotation/treatment.gff3" --genome-fasta "$FASTA" \
+  --parse-type union --exclude-sites "$BASE/annotation/excluded_sites.tsv" \
+  --split-method human --flanking-size 10000 --output-dir "$BASE/datasets/treatment/"
+python -m ecasp train \
+  --train-dataset "$BASE/datasets/treatment/dataset_train.h5" \
+  --test-dataset "$BASE/datasets/treatment/dataset_test.h5" \
+  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num seed1 \
+  --model SpliceAI --flanking-size 10000 --random-seed 1 --epochs 7 --lr 4e-4 \
+  --loss focal_loss --focal-alpha 0.2 1.0 1.0 --focal-gamma 2.0 \
+  --scheduler CosineAnnealingWarmRestarts --cosine-t0 7
 ```
 
----
+3. Prepare these files under `BASE/round2/`. Keep the same site order across features, counts and knockdown indices. The count and expression arrays store 145 cell types followed by the 15 systems in [`SYS` order](workflow/redesign/sys_train.py). The trainer reads rows `145:160` in Python.
 
-<a id="workflow-overview"></a>
-## Full Workflow Overview
+| File | Preparation |
+| --- | --- |
+| `usage/sites.tsv` | Build the [cell-type table](workflow/redesign/round2_celltypes.py) and [site index](workflow/redesign/round2_usage.py) using the long-read transcript matrix and cell metadata. |
+| `usage_reads/counts.npz` | Count junction evidence from aligned long reads with [round2_usage_reads.py](workflow/redesign/round2_usage_reads.py). The transcript-based counts in `usage/` use a different denominator. |
+| `features/emb_lr4e4.npy` | Run [round2_embed.py](workflow/redesign/round2_embed.py) with `--model` pointing to the trained sequence checkpoint and `--out` to a new directory. Reshape the resulting `site_features.npy` to `(-1, 384)` and save it here. |
+| `condition/rbp368rec.npz` | Use the short-read expression matrix, the study RBP list, [marker_recompute.py](workflow/redesign/marker_recompute.py) with `--source record`, [sysscale_condition.py](workflow/redesign/sysscale_condition.py) and [rbp458_condition.py](workflow/redesign/rbp458_condition.py) with `--list user368rec`. |
+| `kd_anchors_r368/{anchors.npz,experiments.tsv}` | [Map knockdown data to sites](workflow/redesign/kd_anchors.py), then run [kd_anchors_subset.py](workflow/redesign/kd_anchors_subset.py) with `--condition rbp368rec --out kd_anchors_r368`. |
 
-- **create-data**: Prepare HDF5 datasets for both the reference dataset and multiple developmental systems (train/validation/test).
-- **prepare-rbp-expression**: Build condition vectors (RBP + HVG) for each developmental system and prepare the zero vector used for reference fine-tuning.
-- **train**: Stage 1, jointly train ECASP across multiple developmental systems with both FiLM and backbone enabled.
-- **transfer**: Stage 2, start from the best Stage 1 checkpoint, freeze FiLM, and fine-tune non-FiLM parameters on the reference dataset.
-- **variant**: Use the final Stage 2 model plus a target-system condition vector for system-specific VCF annotation.
+### Fit the conditional model
 
-The sections below describe each step in detail.
-
----
-
-<a id="create-data"></a>
-## Generate HDF5 Data (`create-data`)
-
-`create-data` performs two tasks: 1) `create_datafile` slices the annotation into sequence windows; 2) `create_dataset` exports HDF5 shards. A typical command is:
+This example fits all training chromosomes and evaluates on the test chromosomes. It builds the projection in the trainer. The study run used the same [projection computed after training](workflow/redesign/sys_span_posthoc.py).
 
 ```bash
-ecasp create-data \
-  --annotation-gff data/tissue_gff3/blood.gff3 \
-  --genome-fasta data/genome.fa \
-  --output-dir /path/dataset_blood \
-  --parse-type canonical \
-  --biotype protein-coding \
-  --chr-split train-test \
-  --split-method human \
-  --split-ratio 0.8 \
-  --val_split_ratio 0.1 \
-  --flanking-size 10000 \
-  --verify-h5 \
-  --remove-paralogs \
-  --min-identity 0.8 \
-  --min-coverage 0.5
-```
-The repository provides one example GFF3 annotation for demonstrating `create-data`, available at [`data/tissue_gff3/blood.gff3`](data/tissue_gff3/blood.gff3). To reproduce the multi-system training setup used in the paper, you should prepare the annotations for the remaining developmental systems yourself.
-
----
-
-<a id="prepare-rbp-expression"></a>
-## Build Condition Vectors (`prepare-rbp-expression`)
-
-Before Stage 1 multi-system joint training, you first need a condition vector for each developmental system. The actual configuration format can be found in [`config/developmental_systems.example.json`](config/developmental_systems.example.json); files such as `data/blood_features.json` and `data/neuron_features.json` referenced there are exported from the shared expression matrix via `ecasp prepare-rbp-expression`.
-
-The current workflow directly uses a single matrix that already contains concatenated RBP + HVG features and has been standardized, for example [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv). Rows are tissue names and columns are features. To generate `blood_features.json`, run:
-
-```bash
-ecasp prepare-rbp-expression \
-  --matrix data/tissue_expression_features_scaled.csv \
-  --tissue blood \
-  --output data/blood_features.json \
-  --format json \
-  --standardize none
+python workflow/redesign/sys_train.py \
+  --fold -1 --seed 27021 --gpu 0 --unit system --design film \
+  --inputs emb_lr4e4 --condition rbp368rec --cond mlp_lnonly \
+  --rank 32 --hidden 512 --dropout 0.5 --cap 100 \
+  --anchors 0.02 --anchor-dir kd_anchors_r368 --cond-pcs 0 --cond-span anchored \
+  --select ll --tag _example
 ```
 
-The same applies to other systems. In addition, Stage 2 reference fine-tuning requires a neutral condition input. The repository already provides [`data/zero_rbp_features.json`](data/zero_rbp_features.json) and [`data/zero_rbp_features.npy`](data/zero_rbp_features.npy) as the zero vector for this step.
+The trainer selects the checkpoint by validation log-likelihood gain over pooled usage. It writes weights and standardization parameters (`.pt`), metrics (`.json`), site indices (`_idx.npy`) and **uncentered deviations** (`_pred.npy`) to `round2/sysruns/`. Use folds `0` through `4` for chromosome cross-validation within the training split. `--holdout-group` additionally excludes a group of systems.
 
----
+## Variant effects and attribution
 
-<a id="train"></a>
-## Stage 1: Multi-System Joint Training (`train`)
-
-After preparing condition vectors for each system, ECASP can be jointly trained across multiple developmental systems. Each system provides its own train/validation/test HDF5 files plus the corresponding condition vector. Training uses `--tissue-config` to mix mini-batches from different systems in a virtual mixed-batch scheme while sharing the same sequence backbone and FiLM branch.
-
-See [`config/developmental_systems.example.json`](config/developmental_systems.example.json) for an example `--tissue-config`.
-
-Example command:
-
-```bash
-ecasp train \
-  --tissue-config config/developmental_systems.json \
-  --flanking-size 10000 \
-  --epochs 20 \
-  --lr 1e-4 \
-  --film-lr-mult 1.0 \
-  --scheduler CosineAnnealingWarmRestarts \
-  --loss focal_loss \
-  --focal-alpha 0.2 1.0 1.0 \
-  --focal-gamma 2.0 \
-  --output-dir runs/stage1_multisystem \
-  --project-name ecasp_stage1 \
-  --random-seed 42
-```
-
-**Notes**:
-
-- Every entry in `--tissue-config` must provide train/valid/test HDF5 files and the matching `rbp_expression`; all vectors must share the same dimensionality and feature order.
-- FiLM is enabled in this stage, and `--film-lr-mult 1.0` means FiLM and backbone are trained together.
-- To stay close to the Methods, use 15 developmental systems, 20 epochs, focal loss, and cosine warm restarts.
-- The best checkpoint from Stage 1, `runs/stage1_multisystem/model_best.pt`, is used to initialize Stage 2 reference fine-tuning.
-
----
-
-<a id="transfer"></a>
-## Stage 2: Freeze FiLM and Fine-Tune the Backbone on Reference Data (`transfer`)
-
-In the current Methods, Stage 2 starts from the best checkpoint of Stage 1 and continues training on the reference dataset. The two key points are: 1) the condition input is replaced with a zero vector so that this stage corresponds to a neutral condition; 2) the FiLM learning-rate multiplier is set to 0 so that only non-FiLM parameters are optimized, effectively freezing FiLM while fine-tuning the backbone/head.
-
-Example command:
-
-```bash
-ecasp transfer \
-  --train-dataset /path/reference/dataset_train.h5 \
-  --test-dataset /path/reference/dataset_test.h5 \
-  --pretrained-model runs/stage1_multisystem/model_best.pt \
-  --flanking-size 10000 \
-  --epochs 20 \
-  --lr 1e-4 \
-  --scheduler CosineAnnealingWarmRestarts \
-  --rbp-expression data/zero_rbp_features.json \
-  --film-lr-mult 0.0 \
-  --unfreeze-all \
-  --output-dir runs/stage2_reference \
-  --project-name ecasp_stage2_reference
-```
-
-**Key notes**:
-
-- `--pretrained-model` should point to the best checkpoint from Stage 1 multi-system joint training.
-- `--rbp-expression data/zero_rbp_features.json` provides the zero-vector input required for reference fine-tuning and corresponds to the neutral condition described in the Methods.
-- `--film-lr-mult 0.0` reduces the FiLM learning rate to zero and therefore freezes FiLM; `--unfreeze-all` allows all remaining non-FiLM parameters to continue training.
-- As in `train`, the `train-dataset` filename only needs to contain `train`; the program automatically resolves `dataset_validation.h5` in the same directory.
-- The final checkpoint from Stage 2, `runs/stage2_reference/model_best.pt`, is the recommended model for downstream `variant` runs and gradient-based analyses; its exported copy is bundled in the repository as [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt).
-- For comparison against the reference-only baseline, use [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt).
-
-The code still supports single-tissue transfer or other freezing strategies, but if you want the workflow to match the paper Methods, the preferred path is: Stage 1 multi-system joint training followed by Stage 2 reference fine-tuning with FiLM frozen.
-
----
-
-<a id="variant"></a>
-## Variant Annotation (`variant`)
-
-Finally, pass a VCF file to the system-specific model to obtain delta scores and splice-site shifts:
-
-```bash
-ecasp variant \
-  --input /path/input.vcf \
-  --output results/annotated_neuron.vcf \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome data/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/neuron_features.json
-```
-
-**Notes**:
-
-- If the checkpoint contains FiLM/conditioning metadata, `variant` validates the dimensionality and feature names of the input vector. Missing or misordered inputs will raise an error to avoid silent prediction bias.
-- To reproduce the paper workflow, always use the final Stage 2 checkpoint and only switch `--rbp-expression` to move between developmental systems. Because the checkpoint is fixed, scores remain directly comparable across systems.
-
----
-
-<a id="gradient-rbp-attribution"></a>
-## RBP Gradient / Contribution Analysis
-
-If you want to inspect conditional-input gradients for a single variant in a given developmental-system context, use `ecasp gradient-rbp-attribution`. Its implementation lives in [`ecasp/scripts/gradient_rbp_attribution.py`](ecasp/scripts/gradient_rbp_attribution.py). The command below computes gradients for RBP/HVG features and writes the result to a TSV file:
-
-```bash
-ecasp gradient-rbp-attribution \
-  --variant 'chr17:28369751:G>GC' \
-  --gene VTN \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json \
-  --film-strengths 1 \
-  --target DS_AG \
-  --rank-metric grad \
-  --top-k 20 \
-  --output results/vtn_blood_rbp_gradient.tsv
-```
-
-Notes:
-
-- `--rank-metric grad` ranks by raw gradient; to rank by the paper-style contribution score, switch back to the default `--rank-metric gradxinput`.
-- The output includes both `grad` and `grad_x_input`, so one run lets you inspect raw gradients and contribution-style values together.
-- To stay consistent with the curated RBP analysis in the paper, add `--rbp-only --rbp-list data/final_RBP_gene_names.txt` to restrict output to the bundled curated RBP set, available at [`data/final_RBP_gene_names.txt`](data/final_RBP_gene_names.txt).
+- [Variant alignment](workflow/redesign/variant_align.py) maps alternate positions back to reference coordinates for substitutions and indels. Set `ECASP_TRUNK` to the matching sequence checkpoint before importing [round2_trunk.py](workflow/redesign/round2_trunk.py).
+- [`sys_score.score_events`](workflow/redesign/sys_score.py) reports reference and alternate usage. Gain scores are `ALT − REF` and loss scores are `REF − ALT`. Scoring centers deviations equally across training systems. Sites with at least 30 informative training-system reads use the observed reference baseline. Other sites use a calibration from sequence probability to pooled usage. Check that `round2/embed/site_prob.npy` used for calibration matches your sequence checkpoint.
+- [Centered integrated gradients](workflow/redesign/sys_attrib.py) attribute the centered logit deviation to expression inputs. Check the sum of contributions with `completeness_error`. These scores describe model sensitivity. Correlated expression can give several genes similar attribution, so individual regulatory mechanisms require independent evidence.

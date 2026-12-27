@@ -1,265 +1,117 @@
 <p align="center">
   <img src="Logo.png" alt="ECASP logo" width="720">
 </p>
-ECASP（Expression-Conditioned AI for Splicing Prediction）是在 PyTorch 中重构和扩展的剪接预测框架，实现了从原始基因组数据到剪接位点预测/变异注释的全流程。本指南按当前 methods 中采用的两阶段训练主线组织：先在多个 developmental systems 上联合训练 ECASP（保留 FiLM 条件分支），再冻结 FiLM，使用 reference dataset 在零向量条件下微调 sequence backbone；最终在推理和 variant 注释阶段重新输入目标 system 的真实表达向量，从而得到 system-specific prediction。
 
-## Quick Start
+# ECASP
 
-如果你只是想先快速跑通推理，而不是从头训练模型，可以直接使用仓库已附带的二阶段 ECASP checkpoint [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt) 和现成的 system 条件向量 [`data/blood_features.json`](data/blood_features.json)。
+[English](README.md) · [模型代码](workflow/redesign/) · [早期权重使用指南](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README_zh.md)
 
-1. 安装：
+**ECASP（Expression-Conditioned AI for Splicing Prediction）** 研究两个相互关联的问题。DNA 序列中的哪些位置可能成为剪接受体或供体？在基因表达谱不同的 15 个发育系统中，同一位点的使用率如何变化？
 
-```bash
-pip install -e .
-ecasp --help
-```
+| 科学问题 | 输入 | 输出 |
+| --- | --- | --- |
+| 剪接位点在哪里？ | 按转录方向排列的基因组 DNA 序列 | 每个碱基属于背景、受体或供体的概率 |
+| 位点使用率如何随系统变化？ | 冻结的序列特征和系统表达谱 | 各系统相对共同基线的位点使用率 logit 偏移 |
+| 变异如何影响剪接？ | 参考和替代等位基因序列、表达谱及使用率基线 | 各系统中两种等位基因的预测使用率及增益或丢失分数 |
 
-2. 直接运行 variant 注释：
+**仓库提供的内容**　当前双层模型的源码位于 [`workflow/redesign/`](workflow/redesign/)。配套的序列层和条件层权重、研究数据及中间矩阵需另行准备。[仓库内的权重](checkpoints/)和[血液系统表达向量](data/blood_features.json)属于早期版本。使用这些文件运行 `ecasp variant`、`transfer` 和 `gradient-rbp-attribution` 时，请参阅[早期版本指南](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README_zh.md)。
 
-```bash
-ecasp variant \
-  --input /path/input.vcf \
-  --output /path/output_annotated.vcf \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json
-```
+## 快速开始
 
-3. 查看该 system 背景下的 RBP/HVG 梯度或 contribution：
+在仓库根目录下运行以下命令。Python 依赖见 [setup.py](setup.py)。训练和特征提取脚本使用 CUDA，下面的示例可在 CPU 上运行。
 
 ```bash
-ecasp gradient-rbp-attribution \
-  --variant 'chr17:28369751:G>GC' \
-  --gene VTN \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json \
-  --film-strengths 1 \
-  --target DS_AG \
-  --rank-metric gradxinput \
-  --top-k 20 \
-  --output /path/vtn_blood_rbp_gradient.tsv
+python -m pip install -e .
+python -m ecasp --help
+python workflow/redesign/sys_train.py --help
 ```
 
-如果要和 reference-only 基线比较，只需把 `--model` 切换为 [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt)。
+```python
+import torch
+from workflow.redesign.sys_train import Model
 
-如果你想换成别的 developmental system，再使用 `ecasp prepare-rbp-expression` 从 [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv) 导出对应 JSON 即可。
+model = Model("film", 384, 714, 32, 512, 0.5, "mlp_lnonly").eval()
+with torch.no_grad():
+    D = model(torch.randn(2, 384), torch.randn(15, 714))
+print(D.shape)  # torch.Size([2, 15])
+```
 
----
+示例使用随机权重和模拟输入，只检查模型接口。每行对应一个位点，每列对应一个发育系统。输出是未经中心化的模型值，尚未加入使用率基线。
 
-## 目录
+## ECASP 如何学习位点使用率
 
-- [环境与资源](#resources)
-- [完整流程概览](#workflow-overview)
-- [生成 HDF5 数据 (`create-data`)](#create-data)
-- [生成条件向量 (`prepare-rbp-expression`)](#prepare-rbp-expression)
-- [第一阶段：多组织联合训练 (`train`)](#train)
-- [第二阶段：冻结 FiLM 并用 reference data 微调 backbone (`transfer`)](#transfer)
-- [Variant 注释 (`variant`)](#variant)
-- [RBP 梯度 / contribution 分析](#gradient-rbp-attribution)
+### 1. 序列层
 
----
+[合并注释脚本](workflow/redesign/build_merged_annotation.py)整合 GENCODE v32 与胚胎长读长转录本。每个基因的阳性标签取所有保留转录本的剪接位点并集。仅由长读长支持、且距同链同类型 GENCODE 位点不超过 30 nt 的新位点从阳性标签中排除。位点坐标取紧邻内含子的外显子碱基。
 
-<a id="resources"></a>
-## 环境与资源
+[序列网络](ecasp/train_base/model.py)在目标区间两侧各使用 5,000 nt 的上下文。训练完成后冻结序列层，[提取位点特征](workflow/redesign/round2_embed.py)。在残差网络的四个阶段分别取位点处的 32 个通道值和 ±50、±300 nt 范围内的通道均值，每个位点共 **384 维特征**。
 
-- **依赖**：Python ≥ 3.10、PyTorch（GPU 训练建议 CUDA≥11.7）、NumPy/Pandas/HDF5/pyfaidx 等；执行 `pip install -e .` 会自动安装需要的 Python 包。
-- **硬件**：基础模型/FiLM 微调建议使用至少 16GB GPU；Variant 注释可在 CPU 上运行但会较慢。
-- **基础数据**：
-  - 参考基因组 FASTA（例：`data/genome.fa` + `.fai`）。
-  - 组织/物种对应的 GTF/GFF 注释文件。仓库提供了一个示例 developmental-system 注释文件 [`data/tissue_gff3/blood.gff3`](data/tissue_gff3/blood.gff3)。
-  - SpliceAI 官方 annotation（示例：`data/grch38.txt`）或自定义注释。
-  - 组织表达矩阵：已拼接且标准化的 RBP+HVG 矩阵，如 [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv)。
-  - 现成的 system 条件向量示例：[`data/blood_features.json`](data/blood_features.json)。
-  - 轻量级 checkpoint：仓库已附带最终二阶段 ECASP 模型 [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt) 和基线比较模型 [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt)。
+### 2. 表达条件层
 
-安装完成后可用下列命令快速检查：
+对每个位点和发育系统，[剪接读段计数脚本](workflow/redesign/round2_usage_reads.py)统计使用该位点的读段数 `R` 和能判断该位点使用情况的读段数 `N`。分母包括使用该位点或支持竞争性剪接的读段。未剪接或在到达剪接位置前就终止的读段不参与计数。仅当 `N > 0` 时，观测使用率为 `R/N`。
+
+[表达向量](workflow/redesign/rbp458_condition.py)包含 **368 个 RNA 结合蛋白（RBP）基因和 346 个额外的标志基因**。短读长计数按系统汇总，转换为 `log(1 + CPM)`，再用训练系统的均值和标准差进行标准化。固定投影保留训练系统的表达向量，以及有可用敲低数据的 RBP 所对应的基因方向。
+
+[FiLM 模型](workflow/redesign/sys_train.py)把序列特征映射为 32 维位点向量 `h_s`。系统表达谱决定各通道的缩放参数和偏置。系统 `c` 中位点 `s` 的使用率由下式给出。
+
+```text
+D(s,c) = wᵀ [γ(c) ⊙ h_s + β(c)]
+logit u(s,c) = logit u_pool(s) + D(s,c) − mean_train D(s,·)
+```
+
+共同基线为所有训练系统中使用该位点的读段总数除以有效读段总数。训练纳入合并使用率在 0.02 至 0.98 之间、且至少两个训练系统有有效读段的位点。二项损失对每个位点和系统组合最多计入 100 条有效读段，超过上限时分子、分母同比例缩放。训练时用截限后的深度加权计算中心化均值。敲低实验的辅助损失鼓励模型预测的跨位点变化与实验观测一致。
+
+## 运行研究流程
+
+脚本保留了研究环境中的路径。运行前请按实际数据位置调整相关脚本中的输入路径和 `BASE` 常量，示例中的 shell 变量 `BASE` 指向同一项目目录。准备表达数据还需要 `anndata` 和 `scanpy`。
+
+### 准备数据并训练序列层
+
+1. 准备 GRCh38 FASTA 和 [build_merged_annotation.py](workflow/redesign/build_merged_annotation.py) 所需的注释文件。人类染色体划分方案以 chr6、chr11 为验证集，以 chr1、chr3、chr5、chr7、chr9 为测试集。
+2. 设置 `BASE` 和 `FASTA`，使用合并注释训练序列模型。
 
 ```bash
-pip install -e .
-ecasp --help
+python workflow/redesign/build_merged_annotation.py --out-dir "$BASE/annotation"
+python -m ecasp create-data \
+  --annotation-gff "$BASE/annotation/treatment.gff3" --genome-fasta "$FASTA" \
+  --parse-type union --exclude-sites "$BASE/annotation/excluded_sites.tsv" \
+  --split-method human --flanking-size 10000 --output-dir "$BASE/datasets/treatment/"
+python -m ecasp train \
+  --train-dataset "$BASE/datasets/treatment/dataset_train.h5" \
+  --test-dataset "$BASE/datasets/treatment/dataset_test.h5" \
+  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num seed1 \
+  --model SpliceAI --flanking-size 10000 --random-seed 1 --epochs 7 --lr 4e-4 \
+  --loss focal_loss --focal-alpha 0.2 1.0 1.0 --focal-gamma 2.0 \
+  --scheduler CosineAnnealingWarmRestarts --cosine-t0 7
 ```
 
----
+3. 在 `BASE/round2/` 下准备以下文件。位点特征、读段计数和敲低数据中的位点索引必须一致。计数和表达矩阵的前 145 行为细胞类型，后 15 行按 [`SYS` 中的顺序](workflow/redesign/sys_train.py)排列发育系统。训练脚本用 Python 切片 `145:160` 读取系统数据。
 
-<a id="workflow-overview"></a>
-## 完整流程概览
+| 文件 | 准备方法 |
+| --- | --- |
+| `usage/sites.tsv` | 使用长读长转录本矩阵和细胞信息生成[细胞类型表](workflow/redesign/round2_celltypes.py)和[位点索引](workflow/redesign/round2_usage.py)。 |
+| `usage_reads/counts.npz` | 用 [round2_usage_reads.py](workflow/redesign/round2_usage_reads.py) 从长读长比对结果统计剪接证据。`usage/` 下按转录本统计的计数使用不同的分母。 |
+| `features/emb_lr4e4.npy` | 运行 [round2_embed.py](workflow/redesign/round2_embed.py)，用 `--model` 指定训练好的序列层权重，用 `--out` 指定新目录。把输出的 `site_features.npy` 重排为 `(-1, 384)` 后保存到此处。 |
+| `condition/rbp368rec.npz` | 准备短读长表达矩阵和研究所用 RBP 列表，依次运行 [marker_recompute.py](workflow/redesign/marker_recompute.py)（`--source record`）、[sysscale_condition.py](workflow/redesign/sysscale_condition.py) 和 [rbp458_condition.py](workflow/redesign/rbp458_condition.py)（`--list user368rec`）。 |
+| `kd_anchors_r368/{anchors.npz,experiments.tsv}` | [将敲低数据映射到位点](workflow/redesign/kd_anchors.py)，再运行 [kd_anchors_subset.py](workflow/redesign/kd_anchors_subset.py)，指定 `--condition rbp368rec --out kd_anchors_r368`。 |
 
-- **create-data**：分别准备 reference dataset 和多 developmental systems 的 HDF5 数据集（训练/验证/测试）。
-- **prepare-rbp-expression**：为每个 developmental system 生成条件向量（RBP + HVG），并准备 reference fine-tuning 所需的零向量。
-- **train**：第一阶段，在多个 developmental systems 上联合训练 ECASP，FiLM 与 backbone 一起学习。
-- **transfer**：第二阶段，以第一阶段最佳 checkpoint 为起点，冻结 FiLM，在 reference dataset 上微调非 FiLM 参数。
-- **variant**：使用第二阶段最终模型 + 目标 system 条件向量，对 VCF 做 system-specific 剪接影响注释。
+### 训练条件层
 
-以下章节将详细说明每一步。
-
----
-
-<a id="create-data"></a>
-## 生成 HDF5 数据 (`create-data`)
-
-`create-data` 会执行两件事：1) `create_datafile` 将注释切成序列窗口；2) `create_dataset` 输出 HDF5 分片。典型命令：
+下面的命令使用全部训练染色体拟合模型，在测试染色体上评估。示例由训练脚本直接构建投影，研究中的模型在训练后[计算同一投影](workflow/redesign/sys_span_posthoc.py)。
 
 ```bash
-ecasp create-data \
-  --annotation-gff data/tissue_gff3/blood.gff3 \
-  --genome-fasta data/genome.fa \
-  --output-dir /path/dataset_blood \
-  --parse-type canonical \
-  --biotype protein-coding \
-  --chr-split train-test \
-  --split-method human \
-  --split-ratio 0.8 \
-  --val_split_ratio 0.1 \
-  --flanking-size 10000 \
-  --verify-h5 \
-  --remove-paralogs \
-  --min-identity 0.8 \
-  --min-coverage 0.5
-```
-仓库内提供了一个用于演示 `create-data` 的示例 GFF3 注释文件 [`data/tissue_gff3/blood.gff3`](data/tissue_gff3/blood.gff3)。若要复现论文中的多系统训练，请自行准备其他 developmental systems 的注释文件。
----
-
-<a id="prepare-rbp-expression"></a>
-## 生成条件向量 (`prepare-rbp-expression`)
-
-在进入第一阶段多组织联合训练之前，需要先为每个 developmental system 准备条件向量。实际配置格式可参考 [`config/developmental_systems.example.json`](config/developmental_systems.example.json)；其中引用的 `data/blood_features.json`、`data/neuron_features.json` 这类文件，都是通过 `ecasp prepare-rbp-expression` 从共享表达矩阵导出的。
-
-现在直接使用单个矩阵（已包含 RBP + HVG，且已标准化）例如 [`data/tissue_expression_features_scaled.csv`](data/tissue_expression_features_scaled.csv)，行是组织名、列是特征名。以 `blood_features.json` 为例，运行：
-
-```bash
-ecasp prepare-rbp-expression \
-  --matrix data/tissue_expression_features_scaled.csv \
-  --tissue blood \
-  --output data/blood_features.json \
-  --format json \
-  --standardize none
+python workflow/redesign/sys_train.py \
+  --fold -1 --seed 27021 --gpu 0 --unit system --design film \
+  --inputs emb_lr4e4 --condition rbp368rec --cond mlp_lnonly \
+  --rank 32 --hidden 512 --dropout 0.5 --cap 100 \
+  --anchors 0.02 --anchor-dir kd_anchors_r368 --cond-pcs 0 --cond-span anchored \
+  --select ll --tag _example
 ```
 
-其他系统同理，此外，第二阶段 reference fine-tuning 需要“中性条件”输入。仓库已提供 [`data/zero_rbp_features.json`](data/zero_rbp_features.json) / [`data/zero_rbp_features.npy`](data/zero_rbp_features.npy) 作为零向量，可直接用于这一阶段。
+训练脚本根据验证集上相对共同基线的对数似然增益选择权重，在 `round2/sysruns/` 下保存权重和标准化参数（`.pt`）、评估指标（`.json`）、位点索引（`_idx.npy`）和**未经中心化的偏移值**（`_pred.npy`）。在训练染色体内部做交叉验证时，分别设置 `--fold 0` 至 `--fold 4`。还可用 `--holdout-group` 额外留出一组发育系统。
 
----
+## 变异效应与表达归因
 
-<a id="train"></a>
-## 第一阶段：多组织联合训练 (`train`)
-
-完成各 system 的条件向量准备后，即可在多个 developmental systems 上联合训练 ECASP。每个 system 提供独立的 train/validation/test HDF5 与对应条件向量；训练时通过 `--tissue-config` 以 virtual mixed-batch 方式混合各 system 的 mini-batch，并共享同一套 sequence backbone 与 FiLM 分支。
-
-`--tissue-config` 的示例配置见 [`config/developmental_systems.example.json`](config/developmental_systems.example.json)。
-
-示例命令：
-
-```bash
-ecasp train \
-  --tissue-config config/developmental_systems.json \
-  --flanking-size 10000 \
-  --epochs 20 \
-  --lr 1e-4 \
-  --film-lr-mult 1.0 \
-  --scheduler CosineAnnealingWarmRestarts \
-  --loss focal_loss \
-  --focal-alpha 0.2 1.0 1.0 \
-  --focal-gamma 2.0 \
-  --output-dir runs/stage1_multisystem \
-  --project-name ecasp_stage1 \
-  --random-seed 42
-```
-
-**提示**：
-
-- `--tissue-config` 中每个条目都要提供 train/valid/test HDF5 与对应 `rbp_expression`；所有向量的维度与特征顺序必须一致。
-- 该阶段 FiLM 处于启用状态，`--film-lr-mult 1.0` 表示 FiLM 与 backbone 一起训练。
-- 若要贴近 methods，可使用 15 个 developmental systems、20 个 epoch、focal loss 和 cosine warm restart。
-- 第一阶段输出的 `runs/stage1_multisystem/model_best.pt` 是第二阶段 reference fine-tuning 的初始化 checkpoint。
-
----
-
-<a id="transfer"></a>
-## 第二阶段：冻结 FiLM 并用 reference data 微调 backbone (`transfer`)
-
-当前 methods 中的第二阶段以上一步最佳 checkpoint 为起点，在 reference dataset 上继续训练。关键点有两个：1）条件输入改为零向量，使这一阶段对应“中性条件”；2）FiLM 分支学习率乘子设为 0，只更新非 FiLM 参数，从而实现“冻结 FiLM、微调 backbone/head”。
-
-示例命令：
-
-```bash
-ecasp transfer \
-  --train-dataset /path/reference/dataset_train.h5 \
-  --test-dataset /path/reference/dataset_test.h5 \
-  --pretrained-model runs/stage1_multisystem/model_best.pt \
-  --flanking-size 10000 \
-  --epochs 20 \
-  --lr 1e-4 \
-  --scheduler CosineAnnealingWarmRestarts \
-  --rbp-expression data/zero_rbp_features.json \
-  --film-lr-mult 0.0 \
-  --unfreeze-all \
-  --output-dir runs/stage2_reference \
-  --project-name ecasp_stage2_reference
-```
-
-**关键说明**：
-
-- `--pretrained-model` 使用第一阶段多组织联合训练得到的最佳 checkpoint。
-- `--rbp-expression data/zero_rbp_features.json` 提供 reference fine-tuning 所需的零向量输入，对应 methods 中的 neutral condition。
-- `--film-lr-mult 0.0` 会将 FiLM 分支学习率降为 0，从而冻结 FiLM；`--unfreeze-all` 允许其余非 FiLM 参数继续训练。
-- 与 `train` 相同，`train-dataset` 名称中包含 `train` 即可，程序会自动在同目录定位 `dataset_validation.h5`。
-- 第二阶段输出的 `runs/stage2_reference/model_best.pt` 是后续 `variant` 和梯度分析推荐使用的最终模型；仓库中已随附对应导出版本 [`checkpoints/ecasp_stage2_model_best.pt`](checkpoints/ecasp_stage2_model_best.pt) 供直接推理。
-- 与 reference-only 基线比较时，可使用 [`checkpoints/spliceai_reference_baseline_model_best.pt`](checkpoints/spliceai_reference_baseline_model_best.pt)。
-
-代码层面仍支持单组织 transfer 或其他冻结策略，但若要与论文 methods 保持一致，应优先采用“第一阶段多组织联合训练 + 第二阶段冻结 FiLM、reference fine-tuning”这条主线。
-
----
-
-<a id="variant"></a>
-## Variant 注释 (`variant`)
-
-最后，将 VCF 输入组织特异模型即可得到 delta 分数和剪接位点位移：
-
-```bash
-ecasp variant \
-  --input /path/input.vcf \
-  --output results/annotated_neuron.vcf \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome data/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/neuron_features.json
-```
-
-**注意**：
-
-- 若 checkpoint 包含 FiLM/条件元数据，`variant` 会检查输入向量维度与名称；缺失或顺序错误会直接报错，避免预测偏差。
-- 复现本文分析时，推荐始终使用第二阶段最终 checkpoint，仅替换 `--rbp-expression` 以切换不同 developmental system；由于 checkpoint 相同，分数可直接跨系统比较。
-
----
-
-<a id="gradient-rbp-attribution"></a>
-## RBP 梯度 / contribution 分析
-
-若希望查看单个变异在给定 developmental system 背景下的条件输入梯度，可使用 `ecasp gradient-rbp-attribution`。其实现位于 [`ecasp/scripts/gradient_rbp_attribution.py`](ecasp/scripts/gradient_rbp_attribution.py)。下面的命令会对指定变异计算 RBP/HVG 特征的梯度，并将结果写成 TSV：
-
-```bash
-ecasp gradient-rbp-attribution \
-  --variant 'chr17:28369751:G>GC' \
-  --gene VTN \
-  --model checkpoints/ecasp_stage2_model_best.pt \
-  --ref-genome /path/genome.fa \
-  --annotation data/grch38_chr.txt \
-  --flanking-size 10000 \
-  --rbp-expression data/blood_features.json \
-  --film-strengths 1 \
-  --target DS_AG \
-  --rank-metric grad \
-  --top-k 20 \
-  --output results/vtn_blood_rbp_gradient.tsv
-```
-
-说明：
-
-- `--rank-metric grad` 用于查看原始梯度；若要按论文中的 contribution score 排序，可改为默认的 `--rank-metric gradxinput`。
-- 脚本输出同时包含 `grad` 和 `grad_x_input` 两列，因此一条命令即可同时查看梯度和 contribution。
-- 若要与论文中的 curated RBP 分析保持一致，可额外传入 `--rbp-only --rbp-list data/final_RBP_gene_names.txt`，仅保留仓库附带的 curated RBP 集合，见 [`data/final_RBP_gene_names.txt`](data/final_RBP_gene_names.txt)。
+- [变异坐标对齐](workflow/redesign/variant_align.py)将替换、插入和删除后的坐标映射回参考序列。在导入 [round2_trunk.py](workflow/redesign/round2_trunk.py) 前，将 `ECASP_TRUNK` 设为配套的序列层权重路径。
+- [`sys_score.score_events`](workflow/redesign/sys_score.py) 输出参考和替代等位基因的使用率。增益分数为 `ALT − REF`，丢失分数为 `REF − ALT`。变异打分时对训练系统等权中心化。训练系统合计至少有 30 条有效读段的位点使用观测参考基线，其余位点通过序列概率校准得到基线。请确认校准所用的 `round2/embed/site_prob.npy` 与当前序列层权重匹配。
+- [中心化积分梯度](workflow/redesign/sys_attrib.py)将中心化后的 logit 偏移分解到表达输入，可用 `completeness_error` 核对各基因贡献之和。归因反映模型对输入的敏感性。表达相关的基因可能获得相似归因，具体调控机制仍需独立证据验证。
