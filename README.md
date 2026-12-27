@@ -17,8 +17,6 @@ python -m pip install "torch>=2.2.1" numpy pandas h5py biopython pysam
 python workflow/redesign/predict.py --example > map2.json
 ```
 
-For the MAP2 variant, `map2.json` should report a donor loss (`DL`) at `chr2:209696350` with a sequence score of about 0.875.
-
 **2. Predict the effect of a variant**
 
 Use an indexed GRCh38 FASTA with `chr` prefixes. Specify the transcript strand and 1-based genomic position. Write REF and ALT in the forward genomic orientation on both strands.

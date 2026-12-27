@@ -17,8 +17,6 @@ python -m pip install "torch>=2.2.1" numpy pandas h5py biopython pysam
 python workflow/redesign/predict.py --example > map2.json
 ```
 
-在 `map2.json` 中，可以看到 MAP2 变异在 `chr2:209696350` 处引起的供体丢失预测（`DL`），序列分数约为 0.875。
-
 **2. 预测变异对剪接的影响**
 
 准备带索引的 GRCh38 FASTA，染色体名使用 `chr` 前缀。指定转录本链方向和从 1 开始的基因组坐标。正负链的 REF 和 ALT 均按基因组正向填写。
