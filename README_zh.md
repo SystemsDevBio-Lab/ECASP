@@ -8,7 +8,7 @@
 
 ## 使用已发布的模型预测
 
-[预训练模型](checkpoints/seed27021/)包含**序列层（seed 1，学习率 4 × 10⁻⁴）**和**条件层（r368kdspan，seed 27021，fold −1）**。条件层使用全部训练染色体拟合，权重文件内含投影矩阵、标准化参数及 15 个发育系统的表达谱。模型目录还提供合并使用率的基线 logit 和固定校准曲线。直接预测无需原始训练数据。
+[ECASP 预训练模型](checkpoints/model/)包含序列层和条件层权重、15 个发育系统的表达谱，以及标准化、投影和校准所需的参数。无需原始训练数据即可直接预测。
 
 ### 在 CPU 上运行 MAP2 示例
 
@@ -85,7 +85,7 @@ python -m ecasp create-data \
 python -m ecasp train \
   --train-dataset "$BASE/datasets/treatment/dataset_train.h5" \
   --test-dataset "$BASE/datasets/treatment/dataset_test.h5" \
-  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num seed1 \
+  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num sequence \
   --model SpliceAI --flanking-size 10000 --random-seed 1 --epochs 7 --lr 4e-4 \
   --loss focal_loss --focal-alpha 0.2 1.0 1.0 --focal-gamma 2.0 \
   --scheduler CosineAnnealingWarmRestarts --cosine-t0 7
@@ -103,11 +103,11 @@ python -m ecasp train \
 
 ### 训练条件层
 
-下面的命令使用全部训练染色体拟合模型，在测试染色体上评估。示例由训练脚本直接构建投影，研究中的模型在训练后[计算同一投影](workflow/redesign/sys_span_posthoc.py)。
+训练前请将 `SEED` 设为整数。下面的命令使用全部训练染色体拟合模型，在测试染色体上评估。示例由训练脚本直接构建投影，研究中的模型在训练后[计算同一投影](workflow/redesign/sys_span_posthoc.py)。
 
 ```bash
 python workflow/redesign/sys_train.py \
-  --fold -1 --seed 27021 --gpu 0 --unit system --design film \
+  --fold -1 --seed "$SEED" --gpu 0 --unit system --design film \
   --inputs emb_lr4e4 --condition rbp368rec --cond mlp_lnonly \
   --rank 32 --hidden 512 --dropout 0.5 --cap 100 \
   --anchors 0.02 --anchor-dir kd_anchors_r368 --cond-pcs 0 --cond-span anchored \

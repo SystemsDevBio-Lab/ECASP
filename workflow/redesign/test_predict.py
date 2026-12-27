@@ -10,7 +10,7 @@ class ReleaseTest(unittest.TestCase):
     def test_map2(self):
         script = Path(__file__).with_name("predict.py")
         result = json.loads(subprocess.check_output([sys.executable, str(script), "--example"]))
-        self.assertEqual(result["seed"], 27021)
+        self.assertEqual(result["model"], "ECASP")
         self.assertAlmostEqual(result["sequence_score"], 0.874582, delta=2e-5)
         events = {e["event"]: e for e in result["events"]}
         self.assertEqual(set(events), {"DG", "DL"})

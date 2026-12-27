@@ -1,4 +1,4 @@
-"""Predict splice-site usage or variant effects with the released seed-27021 model."""
+"""Predict splice-site usage or variant effects with the pretrained ECASP model."""
 import argparse
 import json
 import re
@@ -17,7 +17,7 @@ from sys_train import SYS
 from variant_align import EVENTS, Variant, encode, model_probs, ref_matches, ref_window
 
 ROOT = Path(__file__).resolve().parents[2]
-WEIGHTS = ROOT / "checkpoints/seed27021"
+WEIGHTS = ROOT / "checkpoints/model"
 DIST = 50
 
 
@@ -119,14 +119,14 @@ def main():
     if args.device == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     trunk = TrunkFeatures(0, np.zeros(384, np.float32), np.ones(384, np.float32),
-                          model_path=WEIGHTS / "sequence_seed1.pt").to(args.device).eval()
-    model = SysModel(WEIGHTS / "r368kdspan_seed27021.pt", args.device, bundled=True)
+                          model_path=WEIGHTS / "sequence.pt").to(args.device).eval()
+    model = SysModel(WEIGHTS / "usage.pt", args.device, bundled=True)
     levels = ReleasedLevels(chrom)
     if args.variant:
         result = predict_variant(genome, variant, args.strand, args.threshold, trunk, model, levels)
     else:
         result = predict_site(genome, chrom, pos, args.strand, match[3], trunk, model, levels)
-    print(json.dumps(dict(query=query, strand=args.strand, seed=model.config["seed"],
+    print(json.dumps(dict(query=query, strand=args.strand, model="ECASP",
                           calibration_fold=levels.fold, **result), indent=2, allow_nan=False))
 
 

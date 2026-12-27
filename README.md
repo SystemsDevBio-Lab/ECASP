@@ -8,7 +8,7 @@
 
 ## Predict with the released model
 
-The [pretrained model](checkpoints/seed27021/) pairs the **sequence network (seed 1, learning rate 4 × 10⁻⁴)** with the **r368kdspan FiLM head (seed 27021, fold −1)** trained on all training chromosomes. The head includes the projection, normalization parameters and 15 expression profiles. The bundle also contains pooled baseline logits and frozen calibration curves. Inference needs no training data.
+The [pretrained ECASP model](checkpoints/model/) includes the sequence and usage layers, expression profiles for 15 developmental systems, and the parameters for normalization, projection and calibration. You can run predictions without the original training data.
 
 ### Run the MAP2 example on CPU
 
@@ -85,7 +85,7 @@ python -m ecasp create-data \
 python -m ecasp train \
   --train-dataset "$BASE/datasets/treatment/dataset_train.h5" \
   --test-dataset "$BASE/datasets/treatment/dataset_test.h5" \
-  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num seed1 \
+  --output-dir "$BASE/models/" --project-name round1_treatment_lr4e4 --exp-num sequence \
   --model SpliceAI --flanking-size 10000 --random-seed 1 --epochs 7 --lr 4e-4 \
   --loss focal_loss --focal-alpha 0.2 1.0 1.0 --focal-gamma 2.0 \
   --scheduler CosineAnnealingWarmRestarts --cosine-t0 7
@@ -103,11 +103,11 @@ python -m ecasp train \
 
 ### Fit the conditional model
 
-This example fits all training chromosomes and evaluates on the test chromosomes. It builds the projection in the trainer. The study run used the same [projection computed after training](workflow/redesign/sys_span_posthoc.py).
+Set `SEED` to an integer for your training run. This example fits all training chromosomes and evaluates on the test chromosomes. It builds the projection in the trainer. The study run used the same [projection computed after training](workflow/redesign/sys_span_posthoc.py).
 
 ```bash
 python workflow/redesign/sys_train.py \
-  --fold -1 --seed 27021 --gpu 0 --unit system --design film \
+  --fold -1 --seed "$SEED" --gpu 0 --unit system --design film \
   --inputs emb_lr4e4 --condition rbp368rec --cond mlp_lnonly \
   --rank 32 --hidden 512 --dropout 0.5 --cap 100 \
   --anchors 0.02 --anchor-dir kd_anchors_r368 --cond-pcs 0 --cond-span anchored \
