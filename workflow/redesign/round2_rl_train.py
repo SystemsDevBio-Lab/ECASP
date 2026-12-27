@@ -23,6 +23,7 @@ import time
 import warnings
 from pathlib import Path
 
+import contextlib
 import numpy as np
 import pandas as pd
 import torch
@@ -54,7 +55,14 @@ def main():
     ap.add_argument("--fold", type=int, default=0); ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--design", default="film", choices=["film", "offset"], help="offset: one shift per sample from its RBP vector, no site input")
     ap.add_argument("--systems", action="store_true"); ap.add_argument("--gtex", type=float, default=0.0)
+    ap.add_argument("--systems-only", action="store_true",
+                    help="train on the 15 developmental systems only (reads of all cells of each system pooled); no cell-type conditions")
+    ap.add_argument("--condition", default="rbp_expression.npz",
+                    help="condition file in round2/condition; any file other than the default is standardized (log_cpm) over the training samples of this run")
+    ap.add_argument("--clip-z", type=float, default=0.0, help="with a custom --condition: clip standardized inputs to +-this value (0 = no clipping)")
+    ap.add_argument("--holdout-system", default="", help="with --systems-only: leave this system out of training, centring, offset and epoch selection")
     ap.add_argument("--anchors", type=float, default=0.0, help="weight of the RBP knockdown anchor loss (kd_anchors.py)")
+    ap.add_argument("--extra-anchors", nargs="*", default=[], help="extra anchor sets in round2/kd_anchors/: <name> loads <name>_anchors.npz and <name>_experiments.tsv")
     ap.add_argument("--anchor-mode", default="corr", choices=["mse", "corr"],
                     help="mse: match measured changes; corr: match their pattern across sites within each experiment (scale-free)")
     ap.add_argument("--epochs", type=int, default=30); ap.add_argument("--patience", type=int, default=4)
@@ -75,18 +83,43 @@ def main():
     mu, sd = F[fit].mean(0), F[fit].std(0) + 1e-6; F = ((F - mu) / sd).astype(np.float32)
     z = np.load(R2 / "usage_reads/counts.npz", allow_pickle=True)
     R, N = z["site_reads"].T.astype(np.float32), z["span_reads"].T.astype(np.float32)  # [sites, 160]
-    e = np.load(R2 / "condition/rbp_expression.npz", allow_pickle=True); Z = e["z"].astype(np.float32)  # [160, 356]
+    e = np.load(R2 / "condition" / args.condition, allow_pickle=True); Z = e["z"].astype(np.float32)  # [160, genes]
+    custom = args.condition != "rbp_expression.npz"
+    SYSN = ["IM", "blood", "craniofacial", "endoderm", "endothelium", "epidermis", "head mesoderm", "limb",
+            "neural progenitor", "neuron", "schwann", "sensory neuron", "somatic LPM", "somite", "splanchnic LPM"]
+    trsys = np.ones(15, bool)
+    if args.holdout_system:
+        assert args.systems_only, "--holdout-system needs --systems-only"
+        trsys[SYSN.index(args.holdout_system)] = False
     train_ct = ~ct.held_out.values
     Rt, Nt = R[:, :n], N[:, :n]
-    pooled = (Rt * train_ct).sum(1) / np.maximum((Nt * train_ct).sum(1), 1)
+    if args.systems_only:
+        # the 15 systems (all cells of each system) are the only conditions: the offset is the pooled usage over them
+        Rsy, Nsy = R[:, n:n + 15][:, trsys], N[:, n:n + 15][:, trsys]  # training systems only
+        pooled = Rsy.sum(1) / np.maximum(Nsy.sum(1), 1)
+        has = (Nsy > 0).sum(1) >= 2
+    else:
+        pooled = (Rt * train_ct).sum(1) / np.maximum((Nt * train_ct).sum(1), 1)
+        has = ((Nt > 0) & train_ct).sum(1) >= 2
     offset = np.log(np.clip(pooled, EPS, 1 - EPS) / (1 - np.clip(pooled, EPS, 1 - EPS))).astype(np.float32)
     alt = (pooled >= EPS) & (pooled <= 1 - EPS)
-    has = ((Nt > 0) & train_ct).sum(1) >= 2
     fit_idx = np.nonzero(fit & alt & has)[0]
-    # samples used in training: training cell types (+ systems)
-    cols = list(np.nonzero(train_ct)[0]) + (list(range(n, n + 15)) if args.systems else [])
+    # samples used in training: training cell types (+ systems), or the systems only
+    if args.systems_only:
+        cols = [n + k for k in range(15) if trsys[k]]
+    else:
+        cols = list(np.nonzero(train_ct)[0]) + (list(range(n, n + 15)) if args.systems else [])
+    if custom:  # standardize over this run's training samples
+        lc = e["log_cpm"].astype(np.float32); mu_c, sd_c = lc[cols].mean(0), lc[cols].std(0); sd_c[sd_c < 1e-6] = 1.0
+        Z = ((lc - mu_c) / sd_c).astype(np.float32)
+        if args.clip_z > 0:
+            Z = np.clip(Z, -args.clip_z, args.clip_z)
     Xs = Z[cols]; Rs, Ns = R[:, cols], N[:, cols]
-    centre_mask = np.zeros(len(cols), bool); centre_mask[:int(train_ct.sum())] = True  # centre over training cell types
+    centre_mask = np.zeros(len(cols), bool)
+    if args.systems_only:
+        centre_mask[:] = True  # centre over the 15 systems
+    else:
+        centre_mask[:int(train_ct.sum())] = True  # centre over training cell types
     scale = np.minimum(1.0, CAP / np.maximum(Ns, 1)); Rs_c, Ns_c = Rs * scale, Ns * scale
     if args.gtex > 0:
         g = np.load(R2 / "gtex/gtex_counts.npz", allow_pickle=True)
@@ -104,8 +137,14 @@ def main():
     Zt = T(Z[:n])
     if True:  # anchors are loaded for the held-out evaluation even when the model is not trained on them
         az = np.load(R2 / "kd_anchors/anchors.npz"); kx = pd.read_csv(R2 / "kd_anchors/experiments.tsv", sep="\t")
-        a_exp, a_site, a_obs, a_sig = az["exp"], az["site"], az["dlogit"], az["significant"]
-        a_w = az["weight"] * np.where(a_sig, 1.0, 0.2)
+        a_exp, a_site, a_obs, a_sig, a_wt = az["exp"], az["site"], az["dlogit"], az["significant"], az["weight"]
+        for nm in args.extra_anchors:  # appended with experiment indices shifted
+            ez = np.load(R2 / f"kd_anchors/{nm}_anchors.npz"); ex_ = pd.read_csv(R2 / f"kd_anchors/{nm}_experiments.tsv", sep="\t")
+            off = len(kx); ex_ = ex_.assign(exp=ex_.exp + off)
+            kx = pd.concat([kx, ex_[kx.columns.intersection(ex_.columns)]], ignore_index=True)
+            a_exp = np.concatenate([a_exp, ez["exp"] + off]); a_site = np.concatenate([a_site, ez["site"]])
+            a_obs = np.concatenate([a_obs, ez["dlogit"]]); a_sig = np.concatenate([a_sig, ez["significant"]]); a_wt = np.concatenate([a_wt, ez["weight"]])
+        a_w = a_wt * np.where(a_sig, 1.0, 0.2)
         a_chrom = chrom[a_site]; a_split = split[a_site]
         a_fit = np.nonzero(fit[a_site])[0]; a_fit_sig = a_fit[a_sig[a_fit]]
         a_ev = np.nonzero(ev[a_site])[0]
@@ -169,7 +208,7 @@ def main():
         Dc = D - (D * nn_).sum(1, keepdim=True) / nn_.sum(1, keepdim=True).clamp_min(1e-6)
         return binom(T(goff[idx])[:, None] + Dc, r, nn_)
 
-    Xall = T(Z[:n])
+    Xall = T(Z)  # all 160 conditions: 145 cell types, then the 15 systems
     def predict(idx):
         model.eval(); out = []
         with torch.no_grad():
@@ -185,7 +224,10 @@ def main():
             loss = emb_loss() + (args.gtex * gtex_loss() if args.gtex > 0 else 0) + (args.anchors * anchor_loss() if args.anchors > 0 else 0)
             opt.zero_grad(); loss.backward(); opt.step()
         Dv = predict(val_idx)
-        vc = score(Rt[val_idx], Nt[val_idx], Dv, offset[val_idx], train_ct, train_ct, 50)["corr"]
+        if args.systems_only:
+            vc = score(R[val_idx, n:n + 15], N[val_idx, n:n + 15], Dv[:, n:n + 15], offset[val_idx], trsys, trsys, 50)["corr"]
+        else:
+            vc = score(Rt[val_idx], Nt[val_idx], Dv[:, :n], offset[val_idx], train_ct, train_ct, 50)["corr"]
         print(f"  epoch {ep + 1}: validation corr (>= 50 reads) {vc:.4f} ({time.time() - t0:.0f}s)", flush=True)
         if vc is not None and vc > best + 1e-4:
             best, bad, best_ep = vc, 0, ep + 1; state = {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -195,22 +237,30 @@ def main():
                 break
     model.load_state_dict(state)
     De = predict(ev_idx)
-    res = dict(trainer="rl_binom", design=args.design, systems=args.systems, gtex=args.gtex, fold=args.fold, seed=args.seed, best_epoch=best_ep, validation_corr=best)
+    res = dict(trainer="rl_binom", design=args.design, systems=args.systems, systems_only=args.systems_only, gtex=args.gtex, fold=args.fold, seed=args.seed, best_epoch=best_ep, validation_corr=best,
+               prediction_columns="145 cell types then 15 systems")
+    allsys = trsys
+    res["condition"] = args.condition; res["holdout_system"] = args.holdout_system
     for MIN in (150, 50):
-        res[f"training_cell_types_min{MIN}"] = score(Rt[ev_idx], Nt[ev_idx], De, offset[ev_idx], train_ct, train_ct, MIN)
-        res[f"held_out_cell_types_min{MIN}"] = score(Rt[ev_idx], Nt[ev_idx], De, offset[ev_idx], train_ct, ~train_ct, MIN)
+        res[f"training_cell_types_min{MIN}"] = score(Rt[ev_idx], Nt[ev_idx], De[:, :n], offset[ev_idx], train_ct, train_ct, MIN)
+        res[f"held_out_cell_types_min{MIN}"] = score(Rt[ev_idx], Nt[ev_idx], De[:, :n], offset[ev_idx], train_ct, ~train_ct, MIN)
+        res[f"systems_min{MIN}"] = score(R[ev_idx, n:n + 15], N[ev_idx, n:n + 15], De[:, n:n + 15], offset[ev_idx], allsys, allsys, MIN)
+        if args.holdout_system:
+            res[f"held_out_system_min{MIN}"] = score(R[ev_idx, n:n + 15], N[ev_idx, n:n + 15], De[:, n:n + 15], offset[ev_idx], trsys, ~trsys, MIN)
     # knockdown anchors on the held-out chromosomes: per experiment, correlation of predicted and measured change at
     # significant anchors, and the percentile of the true RBP among in-silico knockdowns of all 356 RBPs
     model.eval(); kd = []
-    with torch.no_grad():
+    film_kd = args.design == "film" and not custom  # knockdown anchors index the 356-RBP condition
+    with torch.no_grad() if film_kd else contextlib.nullcontext():
         H = []
-        for s0 in range(0, len(a_ev), 65536):
+        for s0 in (range(0, len(a_ev), 65536) if film_kd else []):  # the offset design has no site term
             h = model.site(T(F[a_site[a_ev[s0:s0 + 65536]]])); H.append(torch.cat([h, torch.ones_like(h[:, :1])], 1))
-        H = torch.cat(H); dg_true = delta_g()
-        pred_true = (H * dg_true[T(a_exp[a_ev])]).sum(1).cpu().numpy()
-        dg_all = torch.stack([delta_g(r_) for r_ in range(Z.shape[1])])  # [rbp, exp, 33]
+        if film_kd:
+            H = torch.cat(H); dg_true = delta_g()
+            pred_true = (H * dg_true[T(a_exp[a_ev])]).sum(1).cpu().numpy()
+            dg_all = torch.stack([delta_g(r_) for r_ in range(Z.shape[1])])  # [rbp, exp, 33]
     from scipy.stats import spearmanr
-    for k in range(len(exp_r)):
+    for k in (range(len(exp_r)) if film_kd else []):
         m = (a_exp[a_ev] == k) & a_sig[a_ev]
         if m.sum() < 20:
             continue

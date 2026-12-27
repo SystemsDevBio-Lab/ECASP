@@ -21,7 +21,9 @@ OUT = R2 / "explain/map2_rl"
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--gpu", type=int, default=0); args = ap.parse_args(); dev = f"cuda:{args.gpu}"
+    ap = argparse.ArgumentParser(); ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--tags", nargs="+", default=["anchored=_sysgtex_kdc0.02", "unanchored=_sysgtex"]); ap.add_argument("--out", default="map2_nova2_kd.json")
+    args = ap.parse_args(); dev = f"cuda:{args.gpu}"
     sites = pd.read_csv(R2 / "usage/sites.tsv", sep="\t"); ct = pd.read_csv(R2 / "cell_types.tsv", sep="\t"); n = len(ct)
     train_ct = ~ct.held_out.values
     fit = (sites.split.values == "train") & ~np.isin(sites.chrom.values, FOLDS[0])
@@ -36,7 +38,7 @@ def main():
     held = np.isin(sites.chrom.values[a_site], FOLDS[0]) & (sites.split.values[a_site] == "train")
     T = lambda a: torch.as_tensor(a, device=dev)  # noqa: E731
     res = {}
-    for label, tag in (("anchored", "_sysgtex_kdc0.02"), ("unanchored", "_sysgtex")):
+    for label, tag in (t.split("=", 1) for t in args.tags):
         P_map2, P_held, pct = [], [], []
         for seed in range(1, 21):
             path = R2 / f"runs/rlbinom_fold0_seed{seed}{tag}.pt"
@@ -81,7 +83,7 @@ def main():
                           held_out_spearman_all_weighted_anchors=float(spearmanr(a_obs[held], Ph)[0]),
                           nova2_percentile_among_356_rbps_per_seed=pct, nova2_percentile_mean=float(np.mean(pct)),
                           map2_sites=rows)
-    OUT.mkdir(parents=True, exist_ok=True); (OUT / "map2_nova2_kd.json").write_text(json.dumps(res, indent=1))
+    OUT.mkdir(parents=True, exist_ok=True); (OUT / args.out).write_text(json.dumps(res, indent=1))
     for k, v in res.items():
         print("==", k, {a: b for a, b in v.items() if a not in ("map2_sites", "map2_pearson_per_seed", "nova2_percentile_among_356_rbps_per_seed")})
         for r in v["map2_sites"]:

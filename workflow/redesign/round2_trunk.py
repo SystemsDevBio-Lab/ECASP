@@ -28,7 +28,8 @@ from eval_round1 import load_model, BASE  # noqa: E402
 from ecasp.train_base.model import Skip, ResidualUnit  # noqa: E402
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
-MODEL = BASE / "models/SpliceAI_round1_treatment_10000_seed1_rs1/seed1/models/model_best.pt"
+import os as _os
+MODEL = Path(_os.environ["ECASP_TRUNK"]) if "ECASP_TRUNK" in _os.environ else BASE / "models/SpliceAI_round1_treatment_10000_seed1_rs1/seed1/models/model_best.pt"  # ECASP_TRUNK: plan entry 39 correction (lr 4e-4 trunk)
 HALF_CTX, FEAT_W = 5000, 300
 WIN = HALF_CTX + FEAT_W
 

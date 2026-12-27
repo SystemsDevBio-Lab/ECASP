@@ -23,6 +23,26 @@ Main metric (item 21): Pearson correlation between predicted and observed deviat
 with >= 150 spanning reads, at held-out sites; observed deviation = logit usage minus its mean over the covered
 training cell types at that site. Reported for training cell types and for held-out cell types.
 
+Per-cell-type global offset (--ct-offset, default none = unchanged behaviour). The offset of cell type c is fitted on
+the fit chromosomes' alternative sites as a two-way additive model of the logit usage, L(s, c) = a(s) + o(c), with
+a(s) the plain mean over covered training cell types (like the fixed site offset) and o(c) the mean weighted by
+N / (N + 50) (like the loss); o is centred over the training cell types, and held-out cell types get their own value
+from their labels on the same sites (conditional). Saved as runs/<name>_ctoff.npy (145 values).
+  remove  the deviation target loses o(c) (re-centred at each site over the covered training cell types); epochs are
+          chosen and an extra result block (offset_removed_target) reported on the target without o(c)
+  term    film design only: D(s, c) = FiLM(h_s, x_c) + a_s t_c, with a_s = [h_s, 1] . u (a site amplitude read from the
+          site net, u initialized to (0, ..., 0, 1)) and t_c a free per-cell-type parameter initialized at o(c); t does
+          not depend on RBP expression, so gradient attributions over the condition only see the FiLM part
+--ct-offset-amp usage (with remove or term): the offset enters as amp(s) o(c), amp a step function of the site's pooled
+usage over training cell types (bins USAGE_BINS; per bin, the read-weighted slope of the site-centred logit usage on
+the site-centred o(c) over the fit sites, alternated with the amplitude-weighted fit of o and scaled to mean 1 over the
+alternative fit sites; the pooled usage of every site is known, as is the fixed site offset). remove subtracts
+amp(s) o(c); term uses amp(s) ([h_s, 1] . u) t_c (amp passed as an extra, unstandardized last input column).
+Saved as runs/<name>_ctamp.npy (one value per site). --amp-pooled-file replaces the observed pooled usage that places
+sites in the bins by a given per-site value (e.g. predicted from the site features), so that the evaluation sites' own
+labels do not enter the prediction. --site-usage-input observed gives any design the observed pooled usage as an extra
+site input (the information the usage-dependent offset uses), for a like-for-like comparison.
+
 Usage: python round2_train.py --design interaction --fold 0 --gpu 0      (fold -1: all training chromosomes)
 """
 import argparse
@@ -181,6 +201,36 @@ class Deviation(nn.Module):
         return (h[:, None, :] * gamma[None] + beta[None]) @ self.w.weight[0]
 
 
+class FilmCtOffset(Deviation):
+    """FiLM deviation plus a per-cell-type offset outside the RBP pathway (--ct-offset term):
+    D(s, c) = FiLM(h_s, x_c) + a_s t_c, a_s = [h_s, 1] . u, t_c a free parameter (initialized at t_init).
+    The FiLM modules are built first with the same random draws as Deviation("film"), so a run starts from the same
+    FiLM weights as the plain film run of the same seed."""
+
+    def __init__(self, d_site, d_cond, n_ct, n_sys, sys_idx, t_init, rank=32, hidden=256, dropout=0.2, seq_len=0, amp_col=False):
+        # amp_col: the last input column is a fixed site amplitude that multiplies a_s (--ct-offset-amp usage)
+        super().__init__("film", d_site - int(amp_col), d_cond, n_ct, n_sys, sys_idx, rank, hidden, dropout, seq_len)
+        self.amp_col = amp_col
+        self.amp = nn.Linear(rank, 1)
+        nn.init.zeros_(self.amp.weight); nn.init.ones_(self.amp.bias)
+        self.t = nn.Parameter(torch.as_tensor(np.asarray(t_init), dtype=torch.float32))
+
+    def parts(self, f, X_cond):
+        """(FiLM part [B, C], offset part [B, C])."""
+        a0 = None
+        if self.amp_col:
+            f, a0 = f[:, :-1], f[:, -1:]
+        h = self.site(f)
+        gamma, beta = self.cond(X_cond).chunk(2, -1)
+        film = (h[:, None, :] * gamma[None] + beta[None]) @ self.w.weight[0]
+        a = self.amp(h) if a0 is None else a0 * self.amp(h)
+        return film, a * self.t[None, :]
+
+    def forward(self, f, X_cond, held=None):
+        film, off = self.parts(f, X_cond)
+        return film + off
+
+
 def centered(d, mask):
     """Subtract, per site, the mean over the cell types in mask (training cell types covered at the site)."""
     m = mask.float()
@@ -192,7 +242,54 @@ def binom_nll(eta, R, N, mask):
     return -(l * mask).sum() / (N * mask).sum().clamp_min(1)
 
 
-def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev, hd_mask=None):
+USAGE_BINS = np.array([0, .02, .05, .1, .2, .35, .5, .65, .8, .9, .95, .98, .995, 1 + 1e-9])
+
+
+def ct_offsets(L, N, rows, train_ct, n_iter=30, amp=None):
+    """Per-cell-type global offset o(c) of the logit usage L at the given site rows: alternating two-way additive fit
+    L(s, c) = a(s) + o(c); a(s) = plain mean of L - o over the training cell types with >= MIN_MEAN spanning reads,
+    o(c) = mean of L - a weighted by N / (N + 50) over the rows where c has >= MIN_MEAN spanning reads; o is centred over
+    the training cell types. Held-out cell types get their own estimate against the same a(s).
+    amp (optional, one value per site): fit L(s, c) = a(s) + amp(s) o(c) instead (weighted least squares for o)."""
+    Lr, Nr = L[rows], N[rows]
+    cov = Nr >= MIN_MEAN; cm = cov & train_ct[None, :]
+    w = np.where(cov, Nr / (Nr + 50.0), 0.0); Lz = np.where(cov, Lr, 0.0)
+    am = None if amp is None else np.asarray(amp)[rows][:, None]
+    o = np.zeros(L.shape[1])
+    for _ in range(n_iter):
+        if am is None:
+            a = ((Lz - o[None]) * cm).sum(1) / np.maximum(cm.sum(1), 1)
+            o = (w * (Lz - a[:, None])).sum(0) / np.maximum(w.sum(0), 1e-9)
+        else:
+            a = ((Lz - am * o[None]) * cm).sum(1) / np.maximum(cm.sum(1), 1)
+            o = (w * am * (Lz - a[:, None])).sum(0) / np.maximum((w * am ** 2).sum(0), 1e-9)
+        o = o - o[train_ct].mean()
+    return o
+
+
+def usage_amplitude(L, N, pooled, fit_rows, alt_rows, train_ct, n_outer=5):
+    """Offset amplitude as a step function of the pooled usage (USAGE_BINS): per bin, the read-weighted slope of the
+    site-centred logit usage on the site-centred o(c) over the fit sites in the bin, alternated with ct_offsets(amp=...)
+    on the alternative fit sites; slopes scaled to mean 1 over the alternative fit sites.
+    Returns (o, amplitude of every site, slope per bin)."""
+    nb = len(USAGE_BINS) - 1
+    b_all = np.clip(np.digitize(pooled, USAGE_BINS) - 1, 0, nb - 1)
+    o = ct_offsets(L, N, alt_rows, train_ct)
+    Lr, Nr = L[fit_rows], N[fit_rows]; cm = (Nr >= MIN_MEAN) & train_ct[None, :]; k = np.maximum(cm.sum(1, keepdims=True), 1)
+    w = np.where(cm, Nr / (Nr + 50.0), 0.0)
+    d = np.where(cm, Lr, 0.0); d = np.where(cm, d - d.sum(1, keepdims=True) / k, 0.0)
+    bf = b_all[fit_rows]
+    for _ in range(n_outer):
+        oo = np.where(cm, o[None], 0.0); oo = np.where(cm, oo - oo.sum(1, keepdims=True) / k, 0.0)
+        beta = np.bincount(bf, (w * d * oo).sum(1), minlength=nb) / np.maximum(np.bincount(bf, (w * oo * oo).sum(1), minlength=nb), 1e-9)
+        beta = beta / beta[b_all[alt_rows]].mean()
+        o = ct_offsets(L, N, alt_rows, train_ct, amp=beta[b_all])
+    return o, beta[b_all], beta
+
+
+def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev, hd_mask=None, ct_off=None):
+    """ct_off (optional, one value per cell type, or [all sites, cell types]): subtracted from the observed logit usage
+    before centring, i.e. the evaluation target is the deviation without the per-cell-type global offset."""
     model.eval()
     with torch.no_grad():
         D = []
@@ -202,6 +299,9 @@ def evaluate(model, F, X_cond, idx, R, N, offset, train_ct, held_ct, dev, hd_mas
         D = np.concatenate(D) if D else np.zeros((0, len(train_ct)))
     Ro, No = R[idx], N[idx]
     L = logit_u(Ro, No)
+    if ct_off is not None:
+        ct_off = np.asarray(ct_off)
+        L = L - (ct_off[idx] if ct_off.ndim == 2 else ct_off[None, :])
     cov = No >= MIN_EVAL
     covt = cov & train_ct[None, :]
     ok = covt.sum(1) >= 2
@@ -246,6 +346,18 @@ def main():
                     help="label counts: transcript-based (usage) or junction-read-based (usage_reads)")
     ap.add_argument("--condition", default="rbp_expression.npz",
                     help="condition file in round2/condition/ (same layout as rbp_expression.npz: conditions, z)")
+    ap.add_argument("--ct-offset", default="none", choices=["none", "remove", "term"],
+                    help="per-cell-type global offset (see the header): none (default), remove it from the target, or model it with a free per-cell-type term outside the RBP pathway (film only)")
+    ap.add_argument("--ct-offset-amp", default="none", choices=["none", "usage"],
+                    help="with --ct-offset remove/term: usage = the offset's amplitude is a step function of the site's pooled usage (see the header)")
+    ap.add_argument("--amp-pooled-file", default="",
+                    help="with --ct-offset-amp usage: .npy with one pooled usage per site ('{fold}' in the path is replaced by "
+                         "the fold) that places sites in the amplitude bins instead of the observed pooled usage, e.g. a "
+                         "prediction from the site features; default: observed pooled usage over training cell types")
+    ap.add_argument("--site-usage-input", default="none", choices=["none", "observed"],
+                    help="observed: append the logit of the site's observed pooled usage over training cell types (clipped "
+                         "to [0.001, 0.999]) as one more site input column, standardized with the others (a check of what "
+                         "knowing the evaluation sites' average usage is worth); default none")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--dropout", type=float, default=0.2)
@@ -279,6 +391,10 @@ def main():
         Q = np.load(R2 / "embed/site_seq_400.npy").astype(np.float32); seq_len = Q.shape[1]
         F = np.concatenate([F, Q], 1)
     held_ct = ct.held_out.values.astype(bool); train_ct = ~held_ct
+    if args.site_usage_input == "observed":
+        assert seq_len == 0, "--site-usage-input needs inputs without +seq"
+        pu = np.clip((R * train_ct[None]).sum(1) / np.maximum((N * train_ct[None]).sum(1), 1), 1e-3, 1 - 1e-3)
+        F = np.concatenate([F, np.log(pu / (1 - pu))[:, None].astype(np.float32)], 1)
     chrom = sites.chrom.values; split = sites.split.values
     if args.fold >= 0:
         fit = (split == "train") & ~np.isin(chrom, FOLDS[args.fold]); ev = (split == "train") & np.isin(chrom, FOLDS[args.fold])
@@ -307,6 +423,28 @@ def main():
         keep_g = set(np.random.default_rng(100 + args.seed).choice(fg, int(round(args.gene_fraction * len(fg))), replace=False))
         fit_idx = fit_idx[np.isin(sites.gene.values[fit_idx], list(keep_g))]
     obs_dev = L - offset[:, None]  # observed deviation from the fixed offset (clipped logits)
+    ct_off, oc_site = None, None
+    if args.ct_offset != "none":
+        o_rows = np.nonzero(fit & usable & alt)[0]
+        if args.ct_offset_amp == "usage":
+            pooled_amp = pooled
+            if args.amp_pooled_file:
+                pooled_amp = np.load(args.amp_pooled_file.replace("{fold}", str(args.fold))).astype(np.float64)
+                assert pooled_amp.shape == pooled.shape
+            ct_off, amp_site, amp_bins = usage_amplitude(L, N, pooled_amp, np.nonzero(fit & usable)[0], o_rows, train_ct)
+            print("offset amplitude by pooled-usage bin " + ", ".join(f"[{a:g},{b:g}) {v:.2f}" for a, b, v in zip(USAGE_BINS[:-1], USAGE_BINS[1:], amp_bins)), flush=True)
+        else:
+            ct_off = ct_offsets(L, N, o_rows, train_ct); amp_site = np.ones(len(L))
+        oc_full = amp_site[:, None] * ct_off[None, :]  # [sites, cell types]
+        # amp(s) o(c) minus its plain mean over the covered training cell types of each site (what a centred deviation sees)
+        oc_site = (oc_full - (oc_full * covm).sum(1, keepdims=True) / np.maximum(covm.sum(1, keepdims=True), 1)).astype(np.float32)
+        ct_off_eval = oc_full if args.ct_offset_amp == "usage" else ct_off
+        print(f"per-cell-type offsets from {len(o_rows)} fit alternative sites: SD over training cell types "
+              f"{ct_off[train_ct].std():.4f}, held-out {ct_off[~train_ct].std():.4f}", flush=True)
+        if args.ct_offset == "remove":
+            obs_dev = obs_dev - oc_site
+        else:
+            assert args.design == "film", "--ct-offset term is implemented for the film design"
     if args.lowrank_target > 0:
         k = args.lowrank_target; tr = np.nonzero(train_ct)[0]
         W_ = np.where(covm, N / (N + 50.0), 0.0)[:, tr]; O_ = np.nan_to_num(obs_dev[:, tr])
@@ -343,6 +481,12 @@ def main():
     X_cond = torch.as_tensor(X_cond_np, device=dev)
     if args.design.startswith("motif"):
         model = MotifDeviation(F.shape[1] - Mp.shape[1] * Mp.shape[2], X_cond_np.shape[1], Zm, Mp.shape[2], args.rank, args.hidden, args.dropout).to(dev)
+    elif args.ct_offset == "term":
+        amp_col = args.ct_offset_amp == "usage"
+        if amp_col:
+            assert seq_len == 0, "--ct-offset-amp usage with term needs inputs without +seq"
+            F = np.concatenate([F, amp_site[:, None].astype(np.float32)], 1)
+        model = FilmCtOffset(F.shape[1], X_cond_np.shape[1], len(ct), n_sys, sys_idx, ct_off, args.rank, args.hidden, args.dropout, seq_len, amp_col).to(dev)
     else:
         model = Deviation(args.design, F.shape[1], X_cond_np.shape[1], len(ct), n_sys, sys_idx, args.rank, args.hidden, args.dropout, seq_len).to(dev)
     if args.gtex_weight > 0:
@@ -368,13 +512,17 @@ def main():
         f = T(F[idx]); r = T(Rc[idx]); nn_ = T(Nc[idx]); off = T(offset[idx].astype(np.float32))
         cov = (nn_ > 0) & train_mask_ct[None, :] & T(covm[idx])
         d = centered(model(f, X_cond), T(covm[idx]))
+        if args.ct_offset == "remove" and args.loss != "mse":  # the fixed per-cell-type offset joins the fixed site offset
+            off = off[:, None] + T(oc_site[idx])
+        else:
+            off = off[:, None]
         if args.loss == "usage":
             uo = T((Rc[idx] / np.maximum(Nc[idx], 1e-6)).astype(np.float32)); w = cov.float() * nn_ / (nn_ + 50.0)
-            return ((torch.sigmoid(off[:, None] + d) - uo) ** 2 * w).sum() / w.sum().clamp_min(1)
+            return ((torch.sigmoid(off + d) - uo) ** 2 * w).sum() / w.sum().clamp_min(1)
         if args.loss == "mse":
             t = T(np.nan_to_num(obs_dev[idx]).astype(np.float32)); w = cov.float() * nn_ / (nn_ + 50.0)
             return ((d - t) ** 2 * w).sum() / w.sum().clamp_min(1)
-        return binom_nll(off[:, None] + d, r, nn_, cov.float())
+        return binom_nll(off + d, r, nn_, cov.float())
 
     best, best_state, bad = -np.inf, None, 0  # epochs chosen by the main metric on the validation chromosomes
     steps = max(1, len(fit_idx) // args.batch)
@@ -396,7 +544,8 @@ def main():
         model.eval()
         with torch.no_grad():
             vl = float(np.mean([batch_loss(val_idx[s:s + 2048]).item() for s in range(0, len(val_idx), 2048)]))
-        vres, _ = evaluate(model, F, X_cond, val_idx, R, N, offset, train_ct, held_ct, dev)
+        vres, _ = evaluate(model, F, X_cond, val_idx, R, N, offset, train_ct, held_ct, dev,
+                           ct_off=ct_off_eval if args.ct_offset == "remove" else None)
         vc = vres["training_cell_types"]["corr"]
         print(f"  epoch {ep + 1}: validation loss {vl:.5f}, validation deviation correlation {vc:.4f} ({time.time() - t0:.0f}s)", flush=True)
         if vc > best + 1e-4:
@@ -409,8 +558,18 @@ def main():
     hd_all = np.isin(sites.gene.values, list(hd_genes))
     res, D = evaluate(model, F, X_cond, ev_idx, R, N, offset, train_ct, held_ct, dev, hd_mask=hd_all)
     out = dict(design=args.design, inputs=args.inputs, fold=args.fold, seed=args.seed, best_epoch=best_ep, validation_corr=best, **res)
+    if args.ct_offset == "remove":
+        out["offset_removed_target"] = evaluate(model, F, X_cond, ev_idx, R, N, offset, train_ct, held_ct, dev, ct_off=ct_off_eval)[0]
     od = R2 / "runs"; od.mkdir(exist_ok=True)
     name = f"{args.design}_{args.inputs}_fold{args.fold}_seed{args.seed}{args.tag}"
+    if ct_off is not None:
+        out["ct_offset"] = args.ct_offset
+        np.save(od / f"{name}_ctoff.npy", ct_off)
+        if args.ct_offset_amp == "usage":
+            out["ct_offset_amp"] = "usage"; out["usage_bins"] = USAGE_BINS.tolist(); out["amplitude_by_bin"] = amp_bins.tolist()
+            if args.amp_pooled_file:
+                out["amp_pooled_file"] = args.amp_pooled_file
+            np.save(od / f"{name}_ctamp.npy", amp_site.astype(np.float32))
     (od / f"{name}.json").write_text(json.dumps(out, indent=1))
     np.save(od / f"{name}_pred.npy", D.astype(np.float16)); np.save(od / f"{name}_idx.npy", ev_idx)
     torch.save(best_state, od / f"{name}.pt")

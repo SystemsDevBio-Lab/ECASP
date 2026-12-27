@@ -9,7 +9,7 @@ probability tracks (float16), from which the optional predicted-structure inputs
 
 Output (round2/embed/): site_features.npy [n_sites, 4, 3, 32] float16, site_prob.npy [n_sites] float32,
 tracks_<split>.npz (gene names, offsets, acceptor, donor).
-Usage: python round2_embed.py --gpu 0
+Usage: python round2_embed.py --gpu 0 [--model other_round1_model.pt --out other_dir]  (the defaults are the frozen inputs)
 """
 import argparse
 import sys
@@ -35,10 +35,11 @@ HALF = (0, 50, 300)
 @torch.no_grad()
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--gpu", type=int, default=0); ap.add_argument("--batch", type=int, default=24)
+    ap.add_argument("--model", default=str(MODEL)); ap.add_argument("--out", default=str(OUT))
     args = ap.parse_args()
     dev = f"cuda:{args.gpu}"; torch.cuda.set_device(dev)
-    OUT.mkdir(parents=True, exist_ok=True)
-    model = load_model(MODEL, dev)
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    model = load_model(Path(args.model), dev)
     feats = []
     hooks = [m.register_forward_hook(lambda mod, inp, out: feats.append(inp[0]))
              for m in model.residual_units if isinstance(m, Skip)]
@@ -101,12 +102,12 @@ def main():
                 w += len(X)
                 print(f"{split}: shard {i + 1}/{n}", flush=True)
         lens = np.array([len(t) for t in tracks_a]); offs = np.concatenate([[0], np.cumsum(lens)])
-        np.savez(OUT / f"tracks_{split}.npz", genes=np.array([r["name"] for r in rows]), offsets=offs,
+        np.savez(out / f"tracks_{split}.npz", genes=np.array([r["name"] for r in rows]), offsets=offs,
                  acceptor=np.concatenate(tracks_a), donor=np.concatenate(tracks_d),
                  chrom=np.array([r["chrom"] for r in rows]), strand=np.array([r["strand"] for r in rows]),
                  start=np.array([r["start"] for r in rows]), end=np.array([r["end"] for r in rows]))
     assert done.all(), f"{(~done).sum()} sites not reached"
-    np.save(OUT / "site_features.npy", site_feat); np.save(OUT / "site_prob.npy", site_prob)
+    np.save(out / "site_features.npy", site_feat); np.save(out / "site_prob.npy", site_prob)
     print("sites", len(sites), "| median own-class probability", float(np.nanmedian(site_prob)))
 
 
