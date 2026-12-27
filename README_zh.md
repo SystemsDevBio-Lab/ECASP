@@ -4,7 +4,7 @@
 
 **ECASP（Expression-Conditioned AI for Splicing Prediction）** 研究两个相互关联的问题。DNA 序列中的哪些位置可能成为剪接受体或供体？在基因表达谱不同的 15 个发育系统中，同一位点的使用率如何变化？
 
-![ECASP 序列层、表达条件层与 MAP2 供体丢失示例](docs/architecture.svg)
+[![图 5a · ECASP 模型架构](Logo.png)](docs/architecture.svg)
 
 ## 使用已发布的模型预测
 

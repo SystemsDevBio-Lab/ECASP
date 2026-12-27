@@ -4,7 +4,7 @@
 
 **Expression-Conditioned AI for Splicing Prediction** connects two questions. Where does a DNA sequence support a splice acceptor or donor? How does use of that site vary across 15 developmental systems with different gene expression profiles?
 
-![ECASP sequence and expression layers with a MAP2 donor-loss example](docs/architecture.svg)
+[![Fig. 5a — ECASP architecture](Logo.png)](docs/architecture.svg)
 
 ## Predict with the released model
 
