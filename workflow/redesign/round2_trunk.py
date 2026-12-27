@@ -55,9 +55,9 @@ class Genome:
 
 
 class TrunkFeatures(nn.Module):
-    def __init__(self, k_train, mu, sd):
+    def __init__(self, k_train, mu, sd, model_path=None):
         super().__init__()
-        self.m = load_model(MODEL, "cpu")
+        self.m = load_model(MODEL if model_path is None else model_path, "cpu")
         units = list(self.m.residual_units)
         self.segments = [units[5 * i:5 * i + 5] for i in range(4)]
         self.k_train = k_train

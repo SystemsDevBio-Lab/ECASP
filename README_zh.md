@@ -1,42 +1,48 @@
-<p align="center">
-  <img src="Logo.png" alt="ECASP logo" width="720">
-</p>
-
 # ECASP
 
 [English](README.md) · [模型代码](workflow/redesign/) · [早期权重使用指南](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README_zh.md)
 
 **ECASP（Expression-Conditioned AI for Splicing Prediction）** 研究两个相互关联的问题。DNA 序列中的哪些位置可能成为剪接受体或供体？在基因表达谱不同的 15 个发育系统中，同一位点的使用率如何变化？
 
-| 科学问题 | 输入 | 输出 |
-| --- | --- | --- |
-| 剪接位点在哪里？ | 按转录方向排列的基因组 DNA 序列 | 每个碱基属于背景、受体或供体的概率 |
-| 位点使用率如何随系统变化？ | 冻结的序列特征和系统表达谱 | 各系统相对共同基线的位点使用率 logit 偏移 |
-| 变异如何影响剪接？ | 参考和替代等位基因序列、表达谱及使用率基线 | 各系统中两种等位基因的预测使用率及增益或丢失分数 |
+![ECASP 序列层、表达条件层与 MAP2 供体丢失示例](docs/architecture.svg)
 
-**仓库提供的内容**　当前双层模型的源码位于 [`workflow/redesign/`](workflow/redesign/)。配套的序列层和条件层权重、研究数据及中间矩阵需另行准备。[仓库内的权重](checkpoints/)和[血液系统表达向量](data/blood_features.json)属于早期版本。使用这些文件运行 `ecasp variant`、`transfer` 和 `gradient-rbp-attribution` 时，请参阅[早期版本指南](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README_zh.md)。
+## 使用已发布的模型预测
 
-## 快速开始
+[预训练模型](checkpoints/seed27021/)包含**序列层（seed 1，学习率 4 × 10⁻⁴）**和**条件层（r368kdspan，seed 27021，fold −1）**。条件层使用全部训练染色体拟合，权重文件内含投影矩阵、标准化参数及 15 个发育系统的表达谱。模型目录还提供合并使用率的基线 logit 和固定校准曲线。直接预测无需原始训练数据。
 
-在仓库根目录下运行以下命令。Python 依赖见 [setup.py](setup.py)。训练和特征提取脚本使用 CUDA，下面的示例可在 CPU 上运行。
+### 在 CPU 上运行 MAP2 示例
+
+使用 Python 3.10 或更高版本，在仓库根目录运行以下命令。[示例文件](examples/predict/map2_grch38.fa)已包含 `chr2:209696351 G>T` 所在的 GRCh38 参考序列窗口。
 
 ```bash
-python -m pip install -e .
-python -m ecasp --help
-python workflow/redesign/sys_train.py --help
+python -m pip install "torch>=2.2.1" numpy pandas h5py biopython pysam
+python workflow/redesign/predict.py --example > map2.json
 ```
 
-```python
-import torch
-from workflow.redesign.sys_train import Model
+打开 `map2.json`，查找 **chr2:209696350** 的供体丢失事件（`DL`）。预期结果如下，末位可能因计算设备略有差异。
 
-model = Model("film", 384, 714, 32, 512, 0.5, "mlp_lnonly").eval()
-with torch.no_grad():
-    D = model(torch.randn(2, 384), torch.randn(15, 714))
-print(D.shape)  # torch.Size([2, 15])
+| 指标 | REF | ALT | REF − ALT |
+| --- | ---: | ---: | ---: |
+| 序列层供体概率 | 0.889008 | 0.014425 | 0.874582 |
+| 神经元中预测的供体使用率 | 0.073482 | 0.000021 | 0.073461 |
+
+第一行的差值衡量序列对供体位点的支持程度下降了多少。第二行表示模型预测神经元中该供体的使用率下降约 **7.35 个百分点**。结果还包含相邻位点的供体增益事件。这个示例来自训练染色体，用于演示预测流程。
+
+### 对自己的变异或参考位点打分
+
+准备带有索引的 GRCh38 FASTA，染色体名使用 `chr` 前缀。指定转录本链方向和 **1-based 基因组坐标**。正负链均按基因组正向填写大写 REF 和 ALT。预测单个位点时，坐标取紧邻内含子的外显子碱基，类型填 `donor` 或 `acceptor`。如需 GPU，加上 `--device cuda:0`。
+
+```bash
+FASTA=/path/to/GRCh38.fa
+python workflow/redesign/predict.py --fasta "$FASTA" --strand + \
+  --variant chr2:209696351:G:T > variant.json
+python workflow/redesign/predict.py --fasta "$FASTA" --strand + \
+  --site chr2:209696350:donor > site.json
 ```
 
-示例使用随机权重和模拟输入，只检查模型接口。每行对应一个位点，每列对应一个发育系统。输出是未经中心化的模型值，尚未加入使用率基线。
+- **变异预测**　`sequence_delta` 给出 ±50 nt 内受体增益、受体丢失、供体增益和供体丢失（`AG`、`AL`、`DG`、`DL`）各自最大的概率变化。`sequence_score` 取其中最大值。达到 `--threshold`（默认 0.1）的事件会输出 15 个系统的 `usage_ref`、`usage_alt` 和 `signed_change`。`events` 为空表示没有事件达到阈值。被删除位点的 `pos_alt` 为 −1。
+- **参考位点预测**　`sequence_probability` 是指定类型的位点概率。`usage` 给出各系统的使用比例，`centered_logit_shift` 给出相对基线的 logit 偏移。
+- **早期版本**　旧版 `ecasp predict`、`ecasp variant` 和 `gradient-rbp-attribution` 的用法见[早期指南](https://github.com/SystemsDevBio-Lab/ECASP/blob/51b70c62d14acc787bd4c06f98e1a6f8e2c846be/README_zh.md)。[当前预测脚本](workflow/redesign/predict.py)自动加载两层新版权重。
 
 ## ECASP 如何学习位点使用率
 
@@ -63,7 +69,7 @@ logit u(s,c) = logit u_pool(s) + D(s,c) − mean_train D(s,·)
 
 ## 运行研究流程
 
-脚本保留了研究环境中的路径。运行前请按实际数据位置调整相关脚本中的输入路径和 `BASE` 常量，示例中的 shell 变量 `BASE` 指向同一项目目录。准备表达数据还需要 `anndata` 和 `scanpy`。
+如需训练，先运行 `python -m pip install -e .` 安装完整软件包。研究脚本保留了原始环境中的路径。运行前请按实际数据位置调整相关脚本中的输入路径和 `BASE` 常量，示例中的 shell 变量 `BASE` 指向同一项目目录。准备表达数据还需要 `anndata` 和 `scanpy`。
 
 ### 准备数据并训练序列层
 
@@ -112,6 +118,11 @@ python workflow/redesign/sys_train.py \
 
 ## 变异效应与表达归因
 
-- [变异坐标对齐](workflow/redesign/variant_align.py)将替换、插入和删除后的坐标映射回参考序列。在导入 [round2_trunk.py](workflow/redesign/round2_trunk.py) 前，将 `ECASP_TRUNK` 设为配套的序列层权重路径。
-- [`sys_score.score_events`](workflow/redesign/sys_score.py) 输出参考和替代等位基因的使用率。增益分数为 `ALT − REF`，丢失分数为 `REF − ALT`。变异打分时对训练系统等权中心化。训练系统合计至少有 30 条有效读段的位点使用观测参考基线，其余位点通过序列概率校准得到基线。请确认校准所用的 `round2/embed/site_prob.npy` 与当前序列层权重匹配。
+- [变异坐标对齐](workflow/redesign/variant_align.py)将替换、插入和删除后的坐标映射回参考序列。[predict.py](workflow/redesign/predict.py) 已显式指定配套序列层权重。
+- [`sys_score.score_events`](workflow/redesign/sys_score.py) 输出参考和替代等位基因的使用率。增益分数为 `ALT − REF`，丢失分数为 `REF − ALT`。变异打分时对训练系统等权中心化。训练系统合计至少有 30 条有效读段的位点使用观测参考基线，其余位点通过序列概率校准得到基线。ALT 在 REF 基线上加上校准后的 logit 差值。被删除位点的 ALT 使用率为零。
+- [导出的参数](workflow/redesign/export_weights.py)沿用原研究的校准曲线，其来源 `round2/embed/site_prob.npy` 早于最终序列层权重。校准折由染色体决定，验证和测试染色体沿用归档事件表的第 0 折。条件层权重始终使用 fold −1。
 - [中心化积分梯度](workflow/redesign/sys_attrib.py)将中心化后的 logit 偏移分解到表达输入，可用 `completeness_error` 核对各基因贡献之和。归因反映模型对输入的敏感性。表达相关的基因可能获得相似归因，具体调控机制仍需独立证据验证。
+
+### 复现检查
+
+在归档的 1,603 个事件上，固定相同的位点特征和基线 logit 后，发布版条件层在 15 个系统中复算的 REF、ALT 使用率与原结果的最大绝对误差小于 3 × 10⁻⁸。另从 FASTA 出发，在 CPU 上检查了 25 个变异（33 个事件），包括负链插入和删除。发布版与原打分代码的结果相差小于 10⁻⁷。与归档事件表相比，一个插入事件的使用率差异最大约 0.00056。该事件在原序列层结果表和归档事件表中的序列分数已有差异。预测脚本直接从 DNA 序列计算概率。

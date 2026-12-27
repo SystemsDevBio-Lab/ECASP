@@ -52,11 +52,19 @@ class Calibration:
 
 
 class SysModel:
-    def __init__(self, path, dev):
-        d = torch.load(path, map_location=dev, weights_only=False)
+    def __init__(self, path, dev, *, bundled=False):
+        d = torch.load(path, map_location="cpu", weights_only=bundled)
+        if bundled:
+            if d["systems"] != SYS:
+                raise ValueError("Bundled expression rows do not match the expected system order")
+            for k in ("mu", "sd", "mu_c", "sd_c", "proj", "train_systems"):
+                d[k] = d[k].numpy()
+            lc = d["log_cpm"].numpy()
+        else:
+            e = np.load(condition_file(d["config"]), allow_pickle=True)
+            lc = e["log_cpm"][145:160].astype(np.float32)
         c = d["config"]; self.config = c; self.dev = dev
         self.mu, self.sd = d["mu"], d["sd"]; self.trs = d["train_systems"]
-        e = np.load(condition_file(c), allow_pickle=True); lc = e["log_cpm"][145:160].astype(np.float32)
         Z = ((lc - d["mu_c"]) / d["sd_c"]).astype(np.float32)
         if d.get("proj") is not None:  # sys_train.py --cond-pcs
             Z = Z @ d["proj"]

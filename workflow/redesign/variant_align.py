@@ -54,8 +54,10 @@ class Variant:
 def ref_codes_at(g, chrom, r):
     """Reference bases at genomic positions r (1-based), N outside the chromosome."""
     s = g.seq[chrom]; r = np.asarray(r, np.int64)
-    ok = (r >= 1) & (r <= len(s)); out = np.full(len(r), 4, np.uint8)
-    out[ok] = s[r[ok] - 1]
+    # A fetched FASTA slice retains genomic coordinates. Whole chromosomes start at 1.
+    index = r - getattr(g, "start", 1)
+    ok = (index >= 0) & (index < len(s)); out = np.full(len(r), 4, np.uint8)
+    out[ok] = s[index[ok]]
     return out
 
 

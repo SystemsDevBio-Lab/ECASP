@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="558" viewBox="0 0 1140 558" role="img" aria-labelledby="title desc">
+  <title id="title">ECASP • Two-layer splice prediction</title>
+  <desc id="desc">The frozen DNA network predicts acceptor and donor probabilities and supplies site features to a FiLM head. Projected expression of 714 genes modulates that head. Centered deviations and a pooled baseline give usage in 15 systems. The MAP2 example shows donor loss for the G to T variant.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#496379"/></marker>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif;fill:#172e43;font-size:18px}
+      .label {font-size:16px;font-weight:700;letter-spacing:1.5px}
+      .title {font-size:22px;font-weight:700}
+      .sub {font-size:16px;fill:#43596d}
+      .teal {fill:#006b65}
+      .blue {fill:#285caa}
+      .line {stroke:#496379;stroke-width:2.4;fill:none;marker-end:url(#arrow)}
+      .dna {font-family:monospace;font-size:21px;letter-spacing:5px;font-weight:bold}
+    </style>
+  </defs>
+  <rect width="1140" height="558" rx="18" fill="#ffffff"/>
+  <text x="26" y="34" class="label blue">01  /  SEQUENCE LAYER</text>
+  <path d="M255 28H1114" stroke="#bdcfe7" stroke-width="2"/>
+  <rect x="26" y="54" width="277" height="134" rx="12" fill="#eff5fc"/>
+  <text x="45" y="85" class="title">Genomic DNA</text>
+  <text x="45" y="111" class="sub">5,000 nt on each flank</text>
+
+  <text x="45" y="152" class="dna">CAAG<tspan style="fill:#c14817">G</tspan>TG</text>
+  <text x="199" y="151" class="sub">one-hot</text>
+  <path class="line" d="M306 121H355"/>
+  <rect x="360" y="54" width="362" height="134" rx="12" fill="#e5effe"/>
+  <text x="380" y="85" class="title">Dilated residual network</text>
+  <text x="380" y="111" class="sub">Four stages · 32 channels per stage</text>
+  <g fill="#91b4ed">
+    <rect x="380" y="134" width="62" height="31" rx="5"/>
+    <rect x="464" y="134" width="62" height="31" rx="5" fill="#6c9ce0"/>
+    <rect x="548" y="134" width="62" height="31" rx="5" fill="#4279bf"/>
+    <rect x="632" y="134" width="62" height="31" rx="5" fill="#285caa"/>
+  </g>
+  <path d="M442 150H464M526 150H548M610 150H632" stroke="#285caa" stroke-width="3"/>
+  <path class="line" d="M725 121H773"/>
+  <rect x="778" y="54" width="336" height="134" rx="12" fill="#eff5fc"/>
+  <text x="798" y="85" class="title">Splice-site probability</text>
+  <text x="798" y="111" class="sub">Per base · background, acceptor,</text>
+  <text x="798" y="134" class="sub">or donor</text>
+  <text x="798" y="166" class="blue" font-weight="bold">REF vs ALT → sequence score</text>
+  <path class="line" d="M541 189V274"/>
+  <text x="560" y="218" class="blue" font-weight="bold">384 frozen features</text>
+  <text x="560" y="241" class="sub">Site, ±50 nt and ±300 nt</text>
+  <text x="26" y="250" class="label teal">02  /  EXPRESSION-CONDITIONED USAGE</text>
+  <rect x="26" y="279" width="277" height="147" rx="12" fill="#e9f6f3"/>
+  <text x="45" y="311" class="title">System expression</text>
+  <text x="45" y="339" class="sub">368 RBPs + 346 markers</text>
+  <text x="45" y="366" class="sub">Standardize and project</text>
+  <text x="45" y="401" class="teal" font-weight="bold">MLP → scale γ and shift β</text>
+  <path class="line" d="M306 353H355"/>
+  <rect x="360" y="279" width="362" height="147" rx="12" fill="#d6f0eb"/>
+  <text x="380" y="311" class="title">FiLM at each site</text>
+  <text x="380" y="339" class="sub">Site MLP → 32 features h</text>
+  <text x="380" y="368" class="teal" font-weight="bold">D = wᵀ (γ ⊙ h + β)</text>
+  <text x="380" y="401" class="sub">Center D across training systems</text>
+  <path class="line" d="M725 353H773"/>
+  <rect x="778" y="279" width="336" height="147" rx="12" fill="#e9f6f3"/>
+  <text x="798" y="311" class="title">Usage in 15 systems</text>
+  <text x="798" y="339" class="sub">Observed or calibrated baseline</text>
+  <text x="798" y="368" class="teal" style="font-size:16px" font-weight="bold">sigmoid(baseline logit + centered D)</text>
+  <text x="798" y="401" class="sub">Compare alleles within each system</text>
+  <path class="line" d="M960 189V274"/>
+  <rect x="842" y="212" width="236" height="36" rx="18" fill="#fff3e8"/>
+  <text x="960" y="236" text-anchor="middle" class="sub">Calibration of site usage</text>
+  <rect x="26" y="452" width="1088" height="82" rx="12" fill="#192f46"/>
+  <g font-weight="bold">
+    <text x="47" y="483" style="fill:#ffffff">MAP2 · donor loss</text>
+    <text x="386" y="483" style="fill:#b6d5ff">Donor probability</text>
+    <text x="738" y="483" style="fill:#90e7d7">Neuron usage</text>
+  </g>
+  <g style="font-variant-numeric:tabular-nums">
+    <text x="47" y="512" style="fill:#ffffff">chr2:209696351 G → T</text>
+    <text x="386" y="512" style="fill:#ffffff">0.8890 → 0.0144</text>
+    <text x="738" y="512" style="fill:#ffffff">0.073482 → 0.000021</text>
+  </g>
+</svg>
